@@ -225,14 +225,30 @@ def validate_tokens(body) -> dict:
 
 
 def validate_release(body) -> dict:
-    obj = require_object(body, {"ecosystem", "package", "version", "day"},
+    obj = require_object(body, {"ecosystem", "package", "version", "day", "requires"},
                          {"package", "version", "day"})
     ecosystem = ecosystem_of(obj)
     package = require_str(obj["package"], "package", PACKAGE_RE)
     require_version(ecosystem, obj["version"], "version")
     day = require_int(obj["day"], 0, None, "day")
+    requires_in = obj.get("requires", [])
+    if not isinstance(requires_in, list) or len(requires_in) > 10:
+        raise validation_error("requires must be a list of at most 10 requirements")
+    seen = set()
+    requires = []
+    for index, entry in enumerate(requires_in):
+        item = require_object(entry, {"package", "range"}, {"package", "range"},
+                              f"requires[{index}]")
+        required = require_str(item["package"], "package", PACKAGE_RE)
+        if required == package:
+            raise validation_error("a requirement must name another package")
+        if required in seen:
+            raise validation_error("a requirement names a package twice")
+        seen.add(required)
+        rng = require_range(item["range"], ecosystem, f"requires[{index}].range")
+        requires.append({"package": required, "range": rng})
     return {"ecosystem": ecosystem, "package": package, "version": obj["version"],
-            "day": day}
+            "day": day, "requires": requires}
 
 
 def validate_advisory(body) -> dict:
@@ -359,3 +375,12 @@ def validate_ecosystem_query(value):
     if not is_str(value) or value not in ECOSYSTEM_SET:
         raise validation_error("ecosystem must be one of plain, wren, heron, crane")
     return value
+
+
+def validate_as_of(value):
+    """Parse an as_of query value; range checks against state happen in the service."""
+    if value is None:
+        return None
+    if not is_str(value) or not re.fullmatch(r"[0-9]+", value):
+        raise validation_error("as_of must be a day from 0 to the highest accepted day")
+    return int(value)

@@ -1,9 +1,10 @@
-"""Durable state storage for stage 2: atomic snapshots plus a group-committed WAL.
+"""Durable state storage for stage 3: atomic snapshots, group-committed WAL, and
+versioned export/import accepting stage-3 (v3), stage-2 (v2) and frozen stage-1 (v1)
+documents.
 
-Stage-2 export documents use `exposure-stage-2-export` version 1; import also
-accepts the frozen stage-1 `exposure-stage-1-export` version 1 format, mapping
-every package to `plain`.  All validation happens on a temporary state before
-the live state is replaced.
+Stage-1 and stage-2 imports map legacy releases to `requires: []`, keep old
+completed idempotency responses verbatim, and set history_floor to the highest
+day recorded in the imported document.
 """
 from __future__ import annotations
 
@@ -23,8 +24,10 @@ from validation import ApiError, is_int, validation_error
 
 FORMAT_STAGE1 = "exposure-stage-1-export"
 FORMAT_STAGE2 = "exposure-stage-2-export"
+FORMAT_STAGE3 = "exposure-stage-3-export"
 STAGE1_VERSION = 1
 STAGE2_VERSION = 2
+STAGE3_VERSION = 3
 ENCODING = "gzip+base64"
 
 
@@ -39,7 +42,7 @@ def _envelope_hash(fmt: str, payload: dict) -> str:
 
 def _compact_events(events: list[dict]) -> list[dict]:
     """Drop idempotency responses that are exactly the event's plan object; import
-    expands them back.  Large shared-slot plans otherwise appear twice in an export."""
+    expands them back. Large shared-slot plans otherwise appear twice in an export."""
     out = []
     for ev in events:
         if ev.get("t") == "plan" and isinstance(ev.get("idem"), dict) and \
@@ -70,24 +73,83 @@ def _expand_events(events: list[dict]) -> list[dict]:
     return out
 
 
+def _with_empty_requires(events: list[dict]) -> list[dict]:
+    """Widen pre-stage-3 release events with requires: [] (old idem responses untouched)."""
+    out = []
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("t") == "release":
+            if set(ev.keys()) != {"t", "release", "idem"} or \
+                    not isinstance(ev["release"], dict):
+                raise ReplayError("legacy release event has wrong fields")
+            raw = ev["release"]
+            if set(raw.keys()) == {"ecosystem", "package", "version", "day"}:
+                rel = {**raw, "requires": []}
+            elif set(raw.keys()) == {"package", "version", "day"}:
+                rel = {"ecosystem": "plain", **raw, "requires": []}
+            else:
+                raise ReplayError("legacy release payload has wrong fields")
+            out.append({"t": "release", "release": rel, "idem": ev["idem"]})
+        else:
+            out.append(ev)
+    return out
+
+
 def build_export_document(state: State) -> dict:
-    """Serialize a complete, immutable stage-2 export document while the caller holds
-    the state lock.  The compressed payload keeps large plans small and fast to send;
-    everything returned is immutable strings, safe to serialize outside the lock."""
-    payload = {"events": _compact_events(state.events), "highest_day": state.highest_day}
+    """Serialize an immutable stage-3 export document while the caller holds the state
+    lock. The compressed payload keeps large plans small and fast; returned values are
+    immutable strings safe to serialize after the lock is released."""
+    payload = {"events": _compact_events(state.events),
+               "highest_day": state.highest_day,
+               "history_floor": state.history_floor}
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     compressed = gzip.compress(raw, compresslevel=1)
     digest = hashlib.sha256(compressed).hexdigest()
-    return {"format": FORMAT_STAGE2, "version": STAGE2_VERSION, "encoding": ENCODING,
+    return {"format": FORMAT_STAGE3, "version": STAGE3_VERSION, "encoding": ENCODING,
             "data": base64.b64encode(compressed).decode("ascii"), "sha256": digest}
 
 
+def _decode_stage2_or_3(document: dict, version: int, allowed_keys: set[str],
+                        required_keys: set[str]):
+    if set(document.keys()) != {"format", "version", "encoding", "data", "sha256"}:
+        raise validation_error("malformed export document")
+    if type(document["version"]) is not int or document["version"] != version:
+        raise validation_error("unsupported export document")
+    if document["encoding"] != ENCODING:
+        raise validation_error("unsupported export encoding")
+    data = document["data"]
+    digest = document["sha256"]
+    if not isinstance(data, str) or not isinstance(digest, str) or len(digest) != 64:
+        raise validation_error("malformed export document")
+    try:
+        compressed = base64.b64decode(data.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError):
+        raise validation_error("malformed export data") from None
+    if not hmac.compare_digest(digest, hashlib.sha256(compressed).hexdigest()):
+        raise validation_error("export checksum mismatch")
+    try:
+        raw = gzip.decompress(compressed)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, EOFError, UnicodeDecodeError, ValueError):
+        raise validation_error("malformed export payload") from None
+    if not isinstance(payload, dict) or set(payload.keys()) != allowed_keys:
+        raise validation_error("malformed export payload")
+    required = required_keys
+    if any(key not in payload for key in required):
+        raise validation_error("malformed export payload")
+    if not is_int(payload["highest_day"]) or payload["highest_day"] < 0:
+        raise validation_error("malformed highest_day")
+    if not isinstance(payload["events"], list):
+        raise validation_error("malformed events")
+    return payload
+
+
 def parse_export_document(document) -> State:
-    """Validate an export document (stage-2 v2 or exact frozen stage-1 v1) and rebuild
-    its State.  Raises ApiError(422) without touching live state on any failure."""
+    """Validate an export document (stage-3 v3, stage-2 v2 or frozen stage-1 v1) and
+    rebuild its State. Raises ApiError(422) without touching live state on failure."""
     if not isinstance(document, dict):
         raise validation_error("not an export document")
     fmt = document.get("format")
+    floor = 0
     if fmt == FORMAT_STAGE1:
         if set(document.keys()) != {"format", "version", "payload", "sha256"}:
             raise validation_error("malformed export document")
@@ -106,47 +168,38 @@ def parse_export_document(document) -> State:
         if not hmac.compare_digest(digest, _envelope_hash(fmt, payload)):
             raise validation_error("export checksum mismatch")
         try:
-            events = upgrade_legacy_events(payload["events"])
+            events = _with_empty_requires(upgrade_legacy_events(payload["events"]))
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
+        floor = payload["highest_day"]
     elif fmt == FORMAT_STAGE2:
-        if set(document.keys()) != {"format", "version", "encoding", "data", "sha256"}:
-            raise validation_error("malformed export document")
-        if type(document["version"]) is not int or document["version"] != STAGE2_VERSION:
-            raise validation_error("unsupported export document")
-        if document["encoding"] != ENCODING:
-            raise validation_error("unsupported export encoding")
-        data = document["data"]
-        digest = document["sha256"]
-        if not isinstance(data, str) or not isinstance(digest, str) or len(digest) != 64:
-            raise validation_error("malformed export document")
+        payload = _decode_stage2_or_3(document, STAGE2_VERSION,
+                                      {"events", "highest_day"}, {"events", "highest_day"})
         try:
-            compressed = base64.b64decode(data.encode("ascii"), validate=True)
-        except (binascii.Error, UnicodeEncodeError, ValueError):
-            raise validation_error("malformed export data") from None
-        if not hmac.compare_digest(digest, hashlib.sha256(compressed).hexdigest()):
-            raise validation_error("export checksum mismatch")
-        try:
-            raw = gzip.decompress(compressed)
-            payload = json.loads(raw.decode("utf-8"))
-        except (OSError, EOFError, UnicodeDecodeError, ValueError):
-            raise validation_error("malformed export payload") from None
-        if not isinstance(payload, dict) or set(payload.keys()) != {"events", "highest_day"}:
-            raise validation_error("malformed export payload")
-        if not is_int(payload["highest_day"]) or payload["highest_day"] < 0:
-            raise validation_error("malformed highest_day")
-        if not isinstance(payload["events"], list):
-            raise validation_error("malformed events")
+            events = _with_empty_requires(_expand_events(payload["events"]))
+            state = replay_events(events)
+        except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
+            raise validation_error(f"invalid export document: {exc}") from None
+        floor = payload["highest_day"]
+    elif fmt == FORMAT_STAGE3:
+        payload = _decode_stage2_or_3(document, STAGE3_VERSION,
+                                      {"events", "highest_day", "history_floor"},
+                                      {"events", "highest_day", "history_floor"})
+        if not is_int(payload["history_floor"]) or payload["history_floor"] < 0 or \
+                payload["history_floor"] > payload["highest_day"]:
+            raise validation_error("malformed history_floor")
         try:
             events = _expand_events(payload["events"])
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
+        floor = payload["history_floor"]
     else:
         raise validation_error("unsupported export document")
     if state.highest_day != payload["highest_day"]:
         raise validation_error("export highest_day does not match its events")
+    state.history_floor = floor
     return state
 
 

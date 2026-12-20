@@ -12,6 +12,7 @@ from validation import (
     is_str,
     validate_advisory,
     validate_after,
+    validate_as_of,
     validate_change,
     validate_ecosystem_query,
     validate_exploited,
@@ -202,13 +203,18 @@ class Service:
                 raise ApiError(404, "not_found", "unknown deployment")
 
         if route == "deployment_get":
-            return 200, {"deployment": state.deployment_public(params["deployment_id"])}, \
-                store.latest_seq
+            query = parse_qs(query_string, keep_blank_values=True)
+            as_of = self._as_of(state, self._single_query(query, "as_of"))
+            view = state.view_at(as_of) if as_of is not None else None
+            return 200, {"deployment": state.deployment_public(
+                params["deployment_id"], view)}, store.latest_seq
         if route == "advisory_get":
             return 200, {"advisory": state.advisory_public(params["advisory_id"])}, \
                 store.latest_seq
         if route == "summary":
-            return 200, state.summary(), store.latest_seq
+            query = parse_qs(query_string, keep_blank_values=True)
+            as_of = self._as_of(state, self._single_query(query, "as_of"))
+            return 200, state.summary(as_of), store.latest_seq
         if route == "exposures_list":
             body = self._list_exposures(store, state, caller, query_string)
             return 200, body, store.latest_seq
@@ -265,7 +271,8 @@ class Service:
                 return self._refuse(store, state, caller, key, path, canonical, 409,
                                     "already_released", "release already exists")
             release = {"ecosystem": ecosystem, "package": package,
-                       "version": version, "day": day}
+                       "version": version, "day": day,
+                       "requires": validated["requires"]}
             response = {"release": release}
             event = {"t": "release", "release": release}
             return self._succeed(store, state, caller, key, path, canonical, 201,
@@ -431,14 +438,25 @@ class Service:
             raise validation_error(f"{name} must appear once")
         return values[0]
 
+    @staticmethod
+    def _as_of(state: State, raw):
+        as_of = validate_as_of(raw)
+        if as_of is None:
+            return None
+        if as_of > state.highest_day or as_of < state.history_floor:
+            raise validation_error("as_of must be a day from 0 to the highest accepted day")
+        return as_of
+
     def _list_exposures(self, store, state, caller, query_string) -> dict:
         query = parse_qs(query_string, keep_blank_values=True)
         limit_raw = self._single_query(query, "limit")
         after_raw = self._single_query(query, "after")
+        as_of_raw = self._single_query(query, "as_of")
         ecosystem_raw = self._single_query(query, "ecosystem")
         deployment_raw = self._single_query(query, "deployment_id")
         limit = validate_limit(limit_raw)
         after = validate_after(after_raw)
+        as_of = self._as_of(state, as_of_raw)
         ecosystem_filter = validate_ecosystem_query(ecosystem_raw)
         kind = caller_kind(caller)
         team_id = caller[5:] if kind == "team" else None
@@ -452,13 +470,15 @@ class Service:
         else:
             dep_ids = sorted(dep_id for dep_id, dep in state.deployments.items()
                              if dep["team_id"] == team_id)
+        view = state.view_at(as_of) if as_of is not None else state._current_view()
         after_key = after if after is not None else None
         page = []
         has_more = False
         for dep_id in dep_ids:
-            exposures = state.open_exposures.get(dep_id)
+            exposures = view.open_exposures.get(dep_id)
             if not exposures:
                 continue
+            via_map = None
             for advisory_id in sorted(exposures):
                 exposure = exposures[advisory_id]
                 if ecosystem_filter is not None and \
@@ -469,7 +489,11 @@ class Service:
                 if len(page) >= limit:
                     has_more = True
                     break
-                page.append(state.exposure_public(exposure))
+                if via_map is None:
+                    via_map = state.tops_for(view, dep_id)
+                via = via_map.get((exposure["ecosystem"], exposure["package"]), [])
+                page.append(state.exposure_public(exposure, view=view,
+                                                  as_of=as_of, via=via))
             if has_more:
                 break
         return {"exposures": page, "has_more": has_more}

@@ -1,8 +1,8 @@
-"""Domain state and deterministic event application for Exposure stage 2.
+"""Domain state and deterministic event application for Exposure stage 3.
 
-Packages are identified by (ecosystem, package); versions compare in their
-ecosystem's order; yanks, freezes and shared-slot plans are tracked.  Every
-accepted request is one event; persistence and export/import replay events.
+Stage 2's ecosystems/version/yank/freeze/shared-slot model plus release
+requirements, requirement graphs (`via`) and copy-on-write per-day views for
+as-of reads of exposures, summaries and deployments.
 """
 from __future__ import annotations
 
@@ -59,8 +59,100 @@ def inside_parsed(version_key, parsed) -> bool:
     return False
 
 
+def requirement_holds(ecosystem: str, version_text, introduced, fixed) -> bool:
+    if version_text is None:
+        return False
+    key = order_key(ecosystem, version_text)
+    return ((introduced is None or key >= introduced)
+            and (fixed is None or key < fixed))
+
+
+class View:
+    """Read-only snapshot of the view-related containers at the end of one day."""
+
+    __slots__ = ("deployments", "open_exposures", "advisories",
+                 "advisories_by_package")
+
+    def __init__(self, deployments, open_exposures, advisories, advisories_by_package):
+        self.deployments = deployments
+        self.open_exposures = open_exposures
+        self.advisories = advisories
+        self.advisories_by_package = advisories_by_package
+
+
+class PlanContext:
+    """Per-plan cached deployment requirement/release information for fast searches."""
+
+    __slots__ = ("state", "view", "dep_cache", "newer_cache")
+
+    def __init__(self, state, view):
+        self.state = state
+        self.view = view
+        self.dep_cache = {}
+        self.newer_cache = {}
+
+    def dep_info(self, deployment_id: str):
+        cached = self.dep_cache.get(deployment_id)
+        if cached is not None:
+            return cached
+        dep = self.view.deployments.get(deployment_id)
+        running = {}
+        reverse = {}
+        if dep is not None:
+            for pkg, text in dep["packages"].items():
+                version_key = order_key(pkg[0], text)
+                running[pkg] = (text, version_key)
+                record = self.state.releases.get(pkg, {}).get(version_key)
+                if record is not None:
+                    for dep_key, introduced, fixed in record.get("_req_parsed", ()):
+                        reverse.setdefault(dep_key, []).append((pkg, introduced, fixed))
+        cached = (running, reverse)
+        self.dep_cache[deployment_id] = cached
+        return cached
+
+    def newer_list(self, pkg: tuple[str, str], running_text: str):
+        cache_key = (pkg, running_text)
+        cached = self.newer_cache.get(cache_key)
+        if cached is None:
+            running_key = order_key(pkg[0], running_text)
+            keys, records = self.state.version_lists(pkg)
+            cached = [(version_key, record["version"])
+                      for version_key, record in zip(keys, records)
+                      if not record["yanked"] and version_key > running_key]
+            self.newer_cache[cache_key] = cached
+        return cached
+
+    def rule3_problem(self, deployment_id: str, moved: dict):
+        """moved: package key -> (version key, version text), including existing plan
+        upgrades for the deployment plus proposed upgrades. Returns the first broken
+        requirement (holder package key, required package key, introduced, fixed) or
+        None."""
+        running, reverse = self.dep_info(deployment_id)
+        # 1) every requirement of a moved package's new release
+        for pkg, (version_key, _text) in moved.items():
+            record = self.state.releases.get(pkg, {}).get(version_key)
+            if record is None:
+                continue
+            for dep_key, introduced, fixed in record.get("_req_parsed", ()):
+                if dep_key in moved:
+                    dep_version = moved[dep_key][1]
+                else:
+                    base = running.get(dep_key)
+                    dep_version = base[0] if base is not None else None
+                if not requirement_holds(dep_key[0], dep_version, introduced, fixed):
+                    return pkg, dep_key, introduced, fixed
+        # 2) requirements of unmoved running holders on a moved package
+        for dep_key, (_version_key, text) in moved.items():
+            for holder, introduced, fixed in reverse.get(dep_key, ()):
+                if holder in moved:
+                    continue
+                if not requirement_holds(dep_key[0], text, introduced, fixed):
+                    return holder, dep_key, introduced, fixed
+        return None
+
+
 class State:
-    """All state of one Exposure stage-2 service."""
+    """All state of one Exposure stage-3 service."""
 
     def __init__(self):
         self.teams: dict[str, dict] = {}
@@ -80,6 +172,10 @@ class State:
         self.events: list[dict] = []
         self._version_cache: dict[tuple[str, str], tuple[list, list]] = {}
         self._summary_cache: dict | None = None
+        self.views: dict[int, View] = {}
+        self.view_days: list[int] = []
+        self.view_day: int = 0
+        self.history_floor: int = 0
 
     # ---- reset / init --------------------------------------------------------------
 
@@ -116,6 +212,11 @@ class State:
         self.idem_seq = {}
         self._version_cache = {}
         self._summary_cache = None
+        self.history_floor = 0
+        self.views = {0: View(self.deployments, self.open_exposures,
+                              self.advisories, self.advisories_by_package)}
+        self.view_days = [0]
+        self.view_day = 0
         self.events = []
 
     # ---- read helpers --------------------------------------------------------------
@@ -129,6 +230,66 @@ class State:
             cached = ([key for key, _ in items], [record for _, record in items])
             self._version_cache[package_key] = cached
         return cached
+
+    def _ensure_view(self, day: int) -> None:
+        """Make `day` the current copy-on-write view day, freezing earlier days."""
+        if day < self.view_day:
+            raise ReplayError("view event day moves backwards")
+        if day > self.view_day:
+            self.deployments = dict(self.deployments)
+            self.open_exposures = dict(self.open_exposures)
+            self.advisories = dict(self.advisories)
+            self.advisories_by_package = dict(self.advisories_by_package)
+            self.view_day = day
+            self.views[day] = View(self.deployments, self.open_exposures,
+                                   self.advisories, self.advisories_by_package)
+            self.view_days.append(day)
+
+    def view_at(self, day: int) -> View:
+        index = bisect_right(self.view_days, day) - 1
+        if index < 0:
+            return View(self.deployments, self.open_exposures,
+                        self.advisories, self.advisories_by_package)
+        return self.views[self.view_days[index]]
+
+    def _current_view(self) -> View:
+        if not self.view_days:
+            return View(self.deployments, self.open_exposures,
+                        self.advisories, self.advisories_by_package)
+        return self.views[self.view_days[-1]]
+
+    def release_requires_parsed(self, package_key: tuple[str, str], version_text: str):
+        """Parsed requirements of the release matching version_text by same-version order."""
+        ecosystem = package_key[0]
+        record = self.releases.get(package_key, {}).get(order_key(ecosystem, version_text))
+        if record is None:
+            return []
+        return record.get("_req_parsed", [])
+
+    def tops_for(self, view: View, deployment_id: str) -> dict:
+        """package key -> sorted top-level package names reaching it (world_3.tops)."""
+        dep = view.deployments.get(deployment_id)
+        running = dep["packages"] if dep is not None else {}
+        edges = {}
+        for key, version in running.items():
+            edges[key] = [dep_key for dep_key, _, _ in
+                          self.release_requires_parsed(key, version)
+                          if dep_key in running]
+        required = set()
+        for found in edges.values():
+            required.update(found)
+        via_sets = {key: set() for key in running}
+        for top in sorted(set(running) - required):
+            name = top[1]
+            seen = set()
+            stack = [top]
+            while stack:
+                key = stack.pop()
+                if key not in seen:
+                    seen.add(key)
+                    via_sets[key].add(name)
+                    stack.extend(edges[key])
+        return {key: sorted(names) for key, names in via_sets.items()}
 
     def advisory_public(self, advisory_id: str) -> dict:
         adv = self.advisories[advisory_id]
@@ -144,8 +305,8 @@ class State:
             "exploited_day": adv["exploited_day"],
         }
 
-    def deployment_public(self, deployment_id: str) -> dict:
-        dep = self.deployments[deployment_id]
+    def deployment_public(self, deployment_id: str, view: View | None = None) -> dict:
+        dep = (view.deployments if view is not None else self.deployments)[deployment_id]
         return {
             "deployment_id": dep["deployment_id"],
             "team_id": dep["team_id"],
@@ -159,43 +320,58 @@ class State:
             "last_scan_day": dep["last_scan_day"],
         }
 
-    def exposure_public(self, exposure: dict) -> dict:
-        adv = self.advisories[exposure["advisory_id"]]
+    def exposure_public(self, exposure: dict, view: View | None = None,
+                        as_of: int | None = None, via: list | None = None) -> dict:
+        source = view if view is not None else self._current_view()
+        adv = source.advisories[exposure["advisory_id"]]
+        day = as_of if as_of is not None else self.highest_day
+        exploited_day = adv["exploited_day"]
+        exploited = exploited_day is not None and exploited_day <= day
+        if via is None:
+            via = self.tops_for(source, exposure["deployment_id"]).get(
+                (exposure["ecosystem"], exposure["package"]), [])
         return {
             "deployment_id": exposure["deployment_id"],
             "advisory_id": exposure["advisory_id"],
             "ecosystem": exposure["ecosystem"],
             "package": exposure["package"],
             "version": exposure["version"],
+            "via": list(via),
             "opened_day": exposure["opened_day"],
             "fix_by": exposure["fix_by"],
-            "exploited": adv["exploited_day"] is not None,
-            "overdue": self.highest_day > exposure["fix_by"],
+            "exploited": exploited,
+            "overdue": day > exposure["fix_by"],
         }
 
-    def summary(self) -> dict:
-        if self._summary_cache is not None:
+    def summary(self, as_of: int | None = None) -> dict:
+        if as_of is None and self._summary_cache is not None:
             return dict(self._summary_cache)
-        day = self.highest_day
+        if as_of is None:
+            source = self._current_view()
+            day = self.highest_day
+        else:
+            source = self.view_at(as_of)
+            day = as_of
         open_count = overdue = exploited_open = risk = 0
-        for dep_id, exposures in self.open_exposures.items():
-            criticality = self.deployments[dep_id]["criticality"]
+        for dep_id, exposures in source.open_exposures.items():
+            criticality = source.deployments[dep_id]["criticality"]
             for advisory_id, exposure in exposures.items():
-                adv = self.advisories[advisory_id]
+                adv = source.advisories[advisory_id]
                 open_count += 1
                 late = day > exposure["fix_by"]
-                exploited_flag = adv["exploited_day"] is not None
+                exploited_day = adv["exploited_day"]
+                exploited_flag = exploited_day is not None and exploited_day <= day
                 if late:
                     overdue += 1
                 if exploited_flag:
                     exploited_open += 1
-                exploited_factor = 10 if (adv["exploited_day"] is not None
-                                          and adv["exploited_day"] <= day) else 1
+                exploited_factor = 10 if exploited_flag else 1
                 late_factor = 5 if late else 1
                 risk += criticality * adv["severity"] * exploited_factor * late_factor
         result = {"day": day, "open_exposures": open_count, "overdue": overdue,
                   "exploited_open": exploited_open, "risk": risk}
-        self._summary_cache = result
+        if as_of is None:
+            self._summary_cache = result
         return dict(result)
 
     # ---- plans ---------------------------------------------------------------------
@@ -282,101 +458,358 @@ class State:
             return -1 if a["version_key"] > b["version_key"] else 1
         return 0
 
+    def _find_bundle(self, deployment_id: str, initial_chosen: dict,
+                     existing_for_dep: dict, plan_groups: set, plain_count: int,
+                     cost_cur: int, slots: int, ctx: PlanContext,
+                     newest_first: bool = True, max_states: int | None = None):
+        """Find a rule-3-valid set of upgrades for one deployment containing
+        `initial_chosen` (package key -> (version key, version text)), disjoint from
+        `existing_for_dep`, within the remaining slot budget. Returns the chosen dict
+        or None. Complete DFS with memo unless `max_states` is given (fast mode)."""
+        dep = ctx.view.deployments[deployment_id]
+        running = dep["packages"]
+        existing_moved = {pkg: (rec["version_key"], rec["version"])
+                          for pkg, rec in existing_for_dep.items()}
+
+        def added_cost(chosen):
+            extra = 0
+            local_groups = set()
+            for pkg, (vk, _text) in chosen.items():
+                if pkg in existing_for_dep:
+                    continue
+                if pkg[0] == "plain":
+                    extra += 1
+                else:
+                    group = (pkg[0], pkg[1], vk)
+                    if group not in plan_groups and group not in local_groups:
+                        local_groups.add(group)
+                        extra += 1
+            return extra
+
+        def newer_for(pkg):
+            if pkg in existing_for_dep:
+                return []
+            version = running.get(pkg)
+            if version is None:
+                return []
+            cached = ctx.newer_list(pkg, version)
+            return list(reversed(cached)) if newest_first else cached
+
+        seen = set()
+
+        def search(chosen):
+            if max_states is not None and len(seen) >= max_states:
+                return None
+            state_key = frozenset((pkg, vk) for pkg, (vk, _text) in chosen.items())
+            if state_key in seen:
+                return None
+            seen.add(state_key)
+            if cost_cur + added_cost(chosen) > slots:
+                return None
+            moved = dict(existing_moved)
+            for pkg, (vk, text) in chosen.items():
+                moved[pkg] = (vk, text)
+            problem = ctx.rule3_problem(deployment_id, moved)
+            if problem is None:
+                return chosen
+            holder, dep_key, introduced, fixed = problem
+            options = []
+            if dep_key not in chosen and dep_key not in existing_for_dep:
+                for vk, text in newer_for(dep_key):
+                    if requirement_holds(dep_key[0], text, introduced, fixed):
+                        options.append((dep_key, (vk, text)))
+            if holder not in chosen and holder not in existing_for_dep:
+                for vk, text in newer_for(holder):
+                    options.append((holder, (vk, text)))
+            for pkg, target in options:
+                found = search({**chosen, pkg: target})
+                if found is not None:
+                    return found
+            return None
+
+        return search(dict(initial_chosen))
+
     def compute_plan(self, day: int, slots: int) -> list[dict]:
-        """Slot-aware improved policy: choose slot groups by total open weight closed
-        on the plan day (tie newest version, lower first deployment/ecosystem/package),
-        take up to `slots` groups under one-upgrade-per-(deployment, package), cover
-        every required pair when slots remain (rule 4), and never add non-closing
-        upgrades.  Only windowed, non-frozen deployments and released non-yanked
-        versions newer than running are considered."""
+        """Stage-3 requirement-aware shared-slot greedy planner.
+
+        Precomputes rule-3-valid upgrade bundles per (deployment, package) using the
+        best closed-weight target version (tie newest) and requirement-repair search,
+        ranks them by closed weight per slot, applies them greedily with shared-slot
+        costing/revalidation, then completes rule 4 when cost < slots via the same
+        closure-set search.  Output is ordered by slot-group closed weight on the plan
+        day desc, then deployment_id, ecosystem, package (lead ruling 8)."""
         if slots <= 0:
             return []
-        shared_options: dict[tuple, dict] = {}
-        plain_options: list[dict] = []
-        for deployment_id, dep in self.deployments.items():
-            if (day % 7) not in dep["windows"] or self.is_frozen(deployment_id, day):
-                continue
-            exposures = self.open_exposures.get(deployment_id)
-            if not exposures:
-                continue
-            by_package: dict[tuple[str, str], list] = {}
-            for exposure in exposures.values():
-                adv = self.advisories[exposure["advisory_id"]]
-                package_key = (adv["ecosystem"], adv["package"])
-                if package_key not in dep["packages"]:
+        view = self._current_view()
+        eligible = [dep_id for dep_id, dep in view.deployments.items()
+                    if (day % 7) in dep["windows"] and not self.is_frozen(dep_id, day)]
+        if not eligible:
+            return []
+        open_by_dep = view.open_exposures
+        weights = {}
+        for dep_id in eligible:
+            for advisory_id, exposure in open_by_dep.get(dep_id, {}).items():
+                weights[(dep_id, advisory_id)] = self._exposure_weight(
+                    dep_id, exposure, day)
+        ctx = PlanContext(self, view)
+
+        def gain(dep_id, moved):
+            dep = view.deployments[dep_id]
+            running = dep["packages"]
+            open_exp = open_by_dep.get(dep_id, {})
+            total = 0
+            for pkg, version in moved.items():
+                if pkg not in running:
                     continue
-                weight = self._exposure_weight(deployment_id, exposure, day)
-                by_package.setdefault(package_key, []).append((adv, weight))
-            for package_key, weighted_advisories in by_package.items():
-                ecosystem, package = package_key
-                closed = self._candidate_weights(dep, deployment_id, package_key,
+                version_key = order_key(pkg[0], version)
+                for advisory_id in view.advisories_by_package.get(pkg, ()):
+                    adv = view.advisories[advisory_id]
+                    old = open_exp.get(advisory_id)
+                    old_holds = old is not None
+                    new_holds = inside_parsed(version_key, adv["_parsed"])
+                    if old_holds and not new_holds:
+                        total += weights.get((dep_id, advisory_id), 0)
+                    elif new_holds and not old_holds:
+                        exploited = adv["exploited_day"]
+                        factor = 10 if (exploited is not None and exploited <= day) else 1
+                        total -= dep["criticality"] * adv["severity"] * factor
+            return total
+
+        # ---- precompute candidate bundles per (deployment, package) ----------------
+        actions = []
+        empty_existing = {}
+        for dep_id in eligible:
+            dep = view.deployments[dep_id]
+            open_exp = open_by_dep.get(dep_id)
+            if not open_exp:
+                continue
+            by_package = {}
+            for advisory_id, exposure in open_exp.items():
+                adv = view.advisories[advisory_id]
+                pkg = (adv["ecosystem"], adv["package"])
+                if pkg not in dep["packages"]:
+                    continue
+                by_package.setdefault(pkg, []).append(
+                    (adv, weights[(dep_id, advisory_id)]))
+            for pkg, weighted_advisories in by_package.items():
+                closed = self._candidate_weights(dep, dep_id, pkg,
                                                  weighted_advisories, day)
                 if not closed:
                     continue
-                if ecosystem == "plain":
-                    best_weight = None
-                    best_version = None
-                    best_key = None
-                    for version_key, version_text, weight in closed:
-                        # closed is ascending by version_key; >= breaks ties newest
-                        if best_weight is None or weight >= best_weight:
-                            best_weight = weight
-                            best_version = version_text
-                            best_key = version_key
-                    plain_options.append({
-                        "kind": "plain", "ecosystem": ecosystem, "package": package,
-                        "version": best_version, "version_key": best_key,
-                        "value": best_weight, "members": [deployment_id],
-                        "member_weights": {deployment_id: best_weight},
-                        "first": deployment_id,
-                    })
+                # highest closed weight first, ties newest version
+                candidates = sorted(closed, key=lambda row: (row[2], row[0]), reverse=True)
+                bundle = None
+                target_text = None
+                for version_key, version_text, _weight in candidates:
+                    found = self._find_bundle(
+                        dep_id, {pkg: (version_key, version_text)}, empty_existing,
+                        set(), 0, 0, slots, ctx, newest_first=True, max_states=120)
+                    if found is not None:
+                        bundle = found
+                        target_text = version_text
+                        break
+                if bundle is None:
+                    continue
+                moved_init = {p: text for p, (_vk, text) in bundle.items()}
+                est_gain = gain(dep_id, moved_init)
+                est_cost = 0
+                seen_groups = set()
+                for p, (vk, _text) in bundle.items():
+                    if p[0] == "plain":
+                        est_cost += 1
+                    else:
+                        group = (p[0], p[1], vk)
+                        if group not in seen_groups:
+                            seen_groups.add(group)
+                            est_cost += 1
+                score = est_gain / max(1, est_cost)
+                actions.append({
+                    "dep_id": dep_id, "pkg": pkg, "bundle": bundle,
+                    "est_gain": est_gain, "est_cost": est_cost, "score": score,
+                    "target_text": target_text,
+                })
+        actions.sort(key=lambda a: (-a["score"], -a["est_gain"], a["dep_id"],
+                                    a["pkg"][0], a["pkg"][1], a["target_text"]))
+
+        # ---- apply actions greedily -------------------------------------------------
+        plan_by_dep = {}
+        plan_groups = set()
+        plain_count = 0
+        cost_cur = 0
+
+        def added_cost_for(dep_id, additions):
+            existing = plan_by_dep.get(dep_id, {})
+            extra = 0
+            local_groups = set()
+            for pkg, (vk, _text) in additions.items():
+                if pkg in existing:
+                    continue
+                if pkg[0] == "plain":
+                    extra += 1
                 else:
-                    for version_key, version_text, weight in closed:
-                        key = (ecosystem, package, version_key)
-                        option = shared_options.get(key)
-                        if option is None:
-                            option = {
-                                "kind": "shared", "ecosystem": ecosystem,
-                                "package": package, "version": version_text,
-                                "version_key": version_key, "value": 0,
-                                "members": [], "member_weights": {},
-                            }
-                            shared_options[key] = option
-                        option["value"] += weight
-                        option["members"].append(deployment_id)
-                        option["member_weights"][deployment_id] = weight
-        options = plain_options + list(shared_options.values())
-        for option in options:
-            option["members"].sort()
-            option["first"] = option["members"][0]
-        options.sort(key=functools.cmp_to_key(self._option_cmp))
-        covered: set[tuple[str, str, str]] = set()
-        selected = []
-        for option in options:
-            if len(selected) >= slots:
-                break
-            ecosystem, package = option["ecosystem"], option["package"]
-            uncovered = [dep_id for dep_id in option["members"]
-                         if (dep_id, ecosystem, package) not in covered]
-            if not uncovered:
-                continue
-            group_weight = sum(option["member_weights"][dep_id] for dep_id in uncovered)
-            for dep_id in uncovered:
-                covered.add((dep_id, ecosystem, package))
-            selected.append({
-                "ecosystem": ecosystem, "package": package,
-                "version": option["version"], "members": sorted(uncovered),
-                "group_weight": group_weight,
-            })
+                    group = (pkg[0], pkg[1], vk)
+                    if group not in plan_groups and group not in local_groups:
+                        local_groups.add(group)
+                        extra += 1
+            return extra, local_groups
+
+        def attempt(action):
+            nonlocal plain_count, cost_cur
+            dep_id = action["dep_id"]
+            existing = plan_by_dep.get(dep_id, {})
+            if action["pkg"] in existing:
+                return "skip"
+            additions = {}
+            for pkg, (vk, text) in action["bundle"].items():
+                if pkg in existing:
+                    if existing[pkg]["version_key"] != vk:
+                        return "skip"
+                    continue
+                additions[pkg] = (vk, text)
+            if not additions:
+                return "skip"
+            existing_texts = {pkg: rec["version"] for pkg, rec in existing.items()}
+            moved_after = dict(existing_texts)
+            moved_keys = {pkg: (rec["version_key"], rec["version"])
+                          for pkg, rec in existing.items()}
+            for pkg, (vk, text) in additions.items():
+                moved_after[pkg] = text
+                moved_keys[pkg] = (vk, text)
+            if ctx.rule3_problem(dep_id, moved_keys) is not None:
+                return "skip"
+            extra, local_groups = added_cost_for(dep_id, additions)
+            if cost_cur + extra > slots:
+                return "pending"
+            delta_gain = gain(dep_id, moved_after) - gain(dep_id, existing_texts)
+            if (extra > 0 and delta_gain <= 0) or (extra == 0 and delta_gain < 0):
+                return "skip"
+            book = plan_by_dep.setdefault(dep_id, {})
+            for pkg, (vk, text) in additions.items():
+                book[pkg] = {"ecosystem": pkg[0], "package": pkg[1],
+                             "version": text, "version_key": vk}
+                if pkg[0] == "plain":
+                    plain_count += 1
+                else:
+                    plan_groups.add((pkg[0], pkg[1], vk))
+            cost_cur = plain_count + len(plan_groups)
+            return "applied"
+
+        pending = []
+        for action in actions:
+            result = attempt(action)
+            if result == "pending":
+                pending.append(action)
+        progressed = True
+        while progressed and pending:
+            progressed = False
+            still = []
+            for action in pending:
+                result = attempt(action)
+                if result == "applied":
+                    progressed = True
+                elif result == "pending":
+                    still.append(action)
+            pending = still
+
+        # ---- rule 4 completion when cost < slots -----------------------------------
+        if cost_cur < slots:
+            ranked = []
+            for dep_id in eligible:
+                for advisory_id, exposure in open_by_dep.get(dep_id, {}).items():
+                    adv = view.advisories[advisory_id]
+                    pkg = (adv["ecosystem"], adv["package"])
+                    ranked.append((-weights[(dep_id, advisory_id)], dep_id,
+                                   advisory_id, pkg))
+            ranked.sort()
+            while cost_cur < slots:
+                added_any = False
+                for _negw, dep_id, advisory_id, pkg in ranked:
+                    existing = plan_by_dep.get(dep_id, {})
+                    if pkg in existing:
+                        continue
+                    dep = view.deployments[dep_id]
+                    running_version = dep["packages"].get(pkg)
+                    if running_version is None:
+                        continue
+                    adv = view.advisories[advisory_id]
+                    keys, records = self.version_lists(pkg)
+                    running_key = order_key(pkg[0], running_version)
+                    closers = [(vk, rec) for vk, rec in zip(keys, records)
+                               if not rec["yanked"] and vk > running_key
+                               and not inside_parsed(vk, adv["_parsed"])]
+                    if not closers:
+                        continue
+                    closers.reverse()  # prefer newest target
+                    bundle = None
+                    for vk, rec in closers:
+                        bundle = self._find_bundle(
+                            dep_id, {pkg: (vk, rec["version"])}, existing,
+                            plan_groups, plain_count, cost_cur, slots, ctx,
+                            newest_first=True)
+                        if bundle is not None:
+                            break
+                    if bundle is None:
+                        continue
+                    # apply directly (search already checked rule 3 and slot cost)
+                    additions = {}
+                    conflict = False
+                    for p, (vk, text) in bundle.items():
+                        if p in existing:
+                            if existing[p]["version_key"] != vk:
+                                conflict = True
+                                break
+                            continue
+                        additions[p] = (vk, text)
+                    if conflict or not additions:
+                        continue
+                    book = plan_by_dep.setdefault(dep_id, {})
+                    for p, (vk, text) in additions.items():
+                        book[p] = {"ecosystem": p[0], "package": p[1],
+                                   "version": text, "version_key": vk}
+                        if p[0] == "plain":
+                            plain_count += 1
+                        else:
+                            plan_groups.add((p[0], p[1], vk))
+                    cost_cur = plain_count + len(plan_groups)
+                    added_any = True
+                    break
+                if not added_any:
+                    break
+
+        # ---- output in lead-ruling-8 order -----------------------------------------
+        shared_group_weights = {}
         rows = []
-        for group in selected:
-            for dep_id in group["members"]:
-                rows.append((-group["group_weight"], dep_id, group["ecosystem"],
-                             group["package"], group["version"]))
-        rows.sort()
-        return [{"deployment_id": dep_id, "ecosystem": ecosystem,
-                 "package": package, "version": version}
-                for _, dep_id, ecosystem, package, version in rows]
+        for dep_id, book in plan_by_dep.items():
+            open_exp = open_by_dep.get(dep_id, {})
+            for pkg, rec in book.items():
+                version_key = rec["version_key"]
+                closed_weight = 0
+                for advisory_id, exposure in open_exp.items():
+                    adv = view.advisories[advisory_id]
+                    if (adv["ecosystem"], adv["package"]) != pkg:
+                        continue
+                    if not inside_parsed(version_key, adv["_parsed"]):
+                        closed_weight += weights.get((dep_id, advisory_id), 0)
+                if pkg[0] == "plain":
+                    group_weight = closed_weight
+                    group_key = None
+                else:
+                    group_key = (pkg[0], pkg[1], version_key)
+                    shared_group_weights[group_key] = \
+                        shared_group_weights.get(group_key, 0) + closed_weight
+                    group_weight = 0
+                rows.append({"deployment_id": dep_id, "ecosystem": pkg[0],
+                             "package": pkg[1], "version": rec["version"],
+                             "_plain": pkg[0] == "plain", "_group": group_key,
+                             "_gw": group_weight})
+        for row in rows:
+            if not row["_plain"]:
+                row["_gw"] = shared_group_weights[row["_group"]]
+        rows.sort(key=lambda r: (-r["_gw"], r["deployment_id"], r["ecosystem"],
+                                 r["package"], r["version"]))
+        return [{"deployment_id": row["deployment_id"],
+                 "ecosystem": row["ecosystem"], "package": row["package"],
+                 "version": row["version"]} for row in rows]
 
     # ---- event application ---------------------------------------------------------
 
@@ -457,7 +890,24 @@ class State:
                 if version_key in book:
                     raise ReplayError("duplicate release in event stream")
                 self._register_idem(ev["idem"])
-                book[version_key] = {"version": version, "day": day, "yanked": False}
+                requires_public = []
+                requires_parsed = []
+                for requirement in release["requires"]:
+                    rng = requirement["range"]
+                    introduced = rng["introduced"]
+                    fixed = rng["fixed"]
+                    requires_public.append({
+                        "package": requirement["package"],
+                        "range": {"introduced": introduced, "fixed": fixed},
+                    })
+                    requires_parsed.append((
+                        (ecosystem, requirement["package"]),
+                        order_key(ecosystem, introduced) if introduced is not None else None,
+                        order_key(ecosystem, fixed) if fixed is not None else None,
+                    ))
+                book[version_key] = {"version": version, "day": day, "yanked": False,
+                                     "requires": requires_public,
+                                     "_req_parsed": requires_parsed}
                 self._version_cache.pop((ecosystem, package), None)
                 self.highest_day = max(self.highest_day, day)
 
@@ -488,6 +938,7 @@ class State:
                 if advisory_id in self.advisories:
                     raise ReplayError("duplicate advisory in event stream")
                 self._register_idem(ev["idem"])
+                self._ensure_view(public["published_day"])
                 self._store_advisory(public)
                 self._open_advisory_exposures(public)
                 self.highest_day = max(self.highest_day, public["published_day"])
@@ -502,7 +953,10 @@ class State:
                 if self.advisories[advisory_id]["exploited_day"] is not None:
                     raise ReplayError("advisory already exploited in event stream")
                 self._register_idem(ev["idem"])
-                self.advisories[advisory_id]["exploited_day"] = day
+                self._ensure_view(day)
+                updated = dict(self.advisories[advisory_id])
+                updated["exploited_day"] = day
+                self.advisories[advisory_id] = updated
                 self.highest_day = max(self.highest_day, day)
 
             elif kind == "scan":
@@ -519,6 +973,7 @@ class State:
                     if version_key not in self.releases.get(package_key, {}):
                         raise ReplayError("scan event names an unreleased package version")
                 self._register_idem(ev["idem"])
+                self._ensure_view(checked["day"])
                 self._apply_scan(deployment_id, checked["day"], checked["packages"])
                 self.highest_day = max(self.highest_day, checked["day"])
 
@@ -533,11 +988,13 @@ class State:
                 if checked != body:
                     raise ReplayError("change event is not canonical")
                 self._register_idem(ev["idem"])
-                dep = self.deployments[deployment_id]
+                self._ensure_view(checked["day"])
+                updated = dict(self.deployments[deployment_id])
                 if "criticality" in checked:
-                    dep["criticality"] = checked["criticality"]
+                    updated["criticality"] = checked["criticality"]
                 if "windows" in checked:
-                    dep["windows"] = list(checked["windows"])
+                    updated["windows"] = list(checked["windows"])
+                self.deployments[deployment_id] = updated
                 self.highest_day = max(self.highest_day, checked["day"])
 
             elif kind == "token":
@@ -701,7 +1158,8 @@ class State:
         internal["_parsed"] = parse_ranges(public["ecosystem"], public["ranges"])
         self.advisories[public["advisory_id"]] = internal
         package_key = (public["ecosystem"], public["package"])
-        self.advisories_by_package.setdefault(package_key, []).append(public["advisory_id"])
+        existing = self.advisories_by_package.get(package_key, [])
+        self.advisories_by_package[package_key] = [*existing, public["advisory_id"]]
 
     def _open_advisory_exposures(self, public: dict) -> None:
         advisory_id = public["advisory_id"]
@@ -716,7 +1174,8 @@ class State:
             if version is None:
                 continue
             if inside_parsed(order_key(ecosystem, version), parsed):
-                self.open_exposures.setdefault(deployment_id, {})[advisory_id] = {
+                updated_map = dict(self.open_exposures.get(deployment_id, {}))
+                updated_map[advisory_id] = {
                     "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
                     "ecosystem": ecosystem,
@@ -725,19 +1184,21 @@ class State:
                     "opened_day": day,
                     "fix_by": fix_by(day, public["severity"]),
                 }
+                self.open_exposures[deployment_id] = updated_map
 
     def _apply_scan(self, deployment_id: str, day: int, packages: list[dict]) -> None:
         dep = self.deployments[deployment_id]
         new_packages = {(item["ecosystem"], item["package"]): item["version"]
                         for item in packages}
-        exposures = self.open_exposures.setdefault(deployment_id, {})
+        old_map = self.open_exposures.get(deployment_id, {})
+        exposures = dict(old_map)
         for advisory_id in list(exposures.keys()):
             adv = self.advisories[advisory_id]
             package_key = (adv["ecosystem"], adv["package"])
             version = new_packages.get(package_key)
             if version is not None and inside_parsed(
                     order_key(adv["ecosystem"], version), adv["_parsed"]):
-                exposures[advisory_id]["version"] = version
+                exposures[advisory_id] = {**exposures[advisory_id], "version": version}
             else:
                 del exposures[advisory_id]
         for ecosystem, package in sorted(new_packages):
@@ -757,8 +1218,9 @@ class State:
                         "opened_day": day,
                         "fix_by": fix_by(day, adv["severity"]),
                     }
-        dep["packages"] = new_packages
-        dep["last_scan_day"] = day
+        self.open_exposures[deployment_id] = exposures
+        self.deployments[deployment_id] = {**dep, "packages": new_packages,
+                                           "last_scan_day": day}
 
     def _rotate_token(self, target: dict, token: str) -> None:
         caller = target["role"] if "role" in target else "team:" + target["team_id"]
