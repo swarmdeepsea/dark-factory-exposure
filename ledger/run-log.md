@@ -20,6 +20,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 - 2026-12-20T16:52Z: @critic found F-01 [BLOCKER] export race and F-02 [MINOR] trailing-slash routing; metric measured (10 seeds, build 337,098,498 vs §14 baseline 691,762,609, -51.27%). Fix round 1 assigned.
 - 2026-12-20T16:54Z: @builder committed fix round 1 `81466f5`; @critic recheck CLEAR; @verifier completed full verification on `81466f5` with fresh isolated run `exposure-s1-03` (exposure-s1-02 preserved) and corrected b538548 to FAIL.
 - 2026-12-20T16:56:10Z: Stage 1 frozen at stage-1 tree `81466f5`; stage-1/ must not change from here on.
+- 2026-12-20T16:59Z: Stage 2 opened: baseline copy `4ece4a5`, criteria `42f57b4`; @critic posted stage-2 gap list G2-01..G2-33 (`41d8c31`); lead rulings committed `ed4d66b`.
 
 ## Defects caught
 
