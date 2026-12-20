@@ -34,6 +34,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 - 2026-12-20T17:52Z: fix round 1 `9ee8b81`; @critic recheck F3-01 STILL OPEN (timing-04 0.956 s PASS thin, timing-05 FAIL 1.172 s cold day 0 slots=1); fix round 2 assigned (lazy/upper-bound planner, target <=0.4 s).
 - 2026-12-20T18:15Z: fix round 2 `cb9a242` (lazy upper-bound planner); @critic CLEAR (`50f648f`), @verifier PASS (`6780a97`, isolated `exposure-s3-04` claimed stage 3, 103/103 checks, dashboard + timing PASS with clean max 0.443 s run; one timing run aborted under unrelated host load spike, check-side early-abort fixed).
 - 2026-12-20T18:24:00Z: Stage 3 frozen at stage-3 tree `cb9a242`; stage-3/ must not change from here on.
+- 2026-12-20T18:28Z: Stage 4 opened: baseline copy `8f41fb1`, criteria `d97ac9b`; @critic posted stage-4 gap list G4-01..G4-38 and ambiguities A4-01..A4-12 (`ca1d84c`); lead rulings committed `949981f`.
 
 ## Defects caught
 
