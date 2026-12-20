@@ -164,6 +164,8 @@ continues, `world_4.py`, `fixtures.py`, `held.py`, `conftest.py`,
   default audit, with losses 153,647,821 / 198,437,496 / 173,790,098 / 252,257,399 /
   122,777,760. SIGKILL restart after amendments, late exploit, acceptance and late
   scan reproduces all current, `as_of`, `known`, summary and advisory reads exactly.
+- Supplied harness host-mode run into `band-work/checks/exposure-s4-01`: stages 1–4
+  all pass (`claimed stage: 4` on the shipped checks); issue 6/6 sample tests passed.
 - Full-volume stage-4 benchmark (`bench_stage4_volume.py`: 300 deployments, 100
   packages, 3,000 releases, 600 advisories, 30 packages/deployment, 54,000 initial
   exposures, 180 days; day 1 amendments/withdrawals/exploit `since`/acceptances/late
@@ -179,5 +181,5 @@ continues, `world_4.py`, `fixtures.py`, `held.py`, `conftest.py`,
 
 - Did not implement any stage-5 features or read later-stage material.
 - Did not read verifier check code or held-quarter reference keys.
-- Did not run the supplied harness more than once before handoff, and not after
-  handoff.
+- Did not run the supplied harness more than once before handoff (host mode,
+  `exposure-s4-01`), and did not run harness checks after handoff.
