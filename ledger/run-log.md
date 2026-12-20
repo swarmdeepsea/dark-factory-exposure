@@ -11,6 +11,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 ## Notes
 
 - 2026-12-20T16:43Z: @critic posted stage-1 gap list G-01..G-38 before the first build handoff and recorded 10 ambiguities. Lead rulings recorded in `ledger/stage-1/lead-rulings.md`.
+- 2026-12-20T16:51Z: @builder handed off W1-A revision `b538548cd17c2615458933bd2350e6ee42337b92` (stage-1/ 7 files + ledger/stage-1/decisions.md); builder self-check host run `exposure-s1-01` claimed stage 1. Verifier and critic notified.
 
 ## Defects caught
 
