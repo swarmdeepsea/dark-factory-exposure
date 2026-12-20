@@ -60,25 +60,26 @@ def main() -> int:
         return 2
 
     selected = []
-    for cid, req, fn in CHECKS:
+    for cid, req, fn, kind in CHECKS:
         if args.only and not re.search(args.only, cid):
             continue
         if args.skip_restart and "restart" in cid:
             continue
-        selected.append((cid, req, fn))
+        selected.append((cid, req, fn, kind))
 
     results = []
-    passed = failed = skipped = 0
+    passed = failed = skipped = policy_deviations = 0
     started = time.time()
-    for cid, req, fn in selected:
+    for cid, req, fn, kind in selected:
         t0 = time.perf_counter()
         try:
             fn(ctx)
             elapsed = time.perf_counter() - t0
             passed += 1
-            results.append({"id": cid, "requirement": req, "status": "PASS",
-                            "elapsed_s": round(elapsed, 3)})
-            print(f"PASS  {cid}  [{req}]  ({elapsed:.2f}s)")
+            tag = "PASS(policy)" if kind == "policy" else "PASS"
+            results.append({"id": cid, "requirement": req, "kind": kind,
+                            "status": "PASS", "elapsed_s": round(elapsed, 3)})
+            print(f"{tag}  {cid}  [{req}]  ({elapsed:.2f}s)")
         except Exception as exc:  # noqa: BLE001
             elapsed = time.perf_counter() - t0
             if isinstance(exc, CheckFailure):
@@ -87,20 +88,35 @@ def main() -> int:
                 msg = f"{type(exc).__name__}: {exc}"
                 tb = traceback.format_exc(limit=4)
                 msg += "\n" + tb.strip()
-            failed += 1
-            results.append({"id": cid, "requirement": req, "status": "FAIL",
-                            "elapsed_s": round(elapsed, 3), "error": msg})
-            print(f"FAIL  {cid}  [{req}]  ({elapsed:.2f}s)")
-            print(f"      {msg}")
+            if kind == "policy":
+                # Lead refinement: a deviation from the specific planner policy
+                # (max-weight/tie-newest/no-non-closing) is a policy-deviation finding
+                # for lead/critic, not an automatic spec FAIL; rules 3/4 and loss are
+                # enforced by the spec checks.
+                policy_deviations += 1
+                results.append({"id": cid, "requirement": req, "kind": kind,
+                                "status": "POLICY_DEVIATION",
+                                "elapsed_s": round(elapsed, 3), "error": msg})
+                print(f"POLICY-DEVIATION  {cid}  [{req}]  ({elapsed:.2f}s)")
+                print(f"      {msg}")
+            else:
+                failed += 1
+                results.append({"id": cid, "requirement": req, "kind": kind,
+                                "status": "FAIL", "elapsed_s": round(elapsed, 3),
+                                "error": msg})
+                print(f"FAIL  {cid}  [{req}]  ({elapsed:.2f}s)")
+                print(f"      {msg}")
     api.close()
     total = time.time() - started
-    print(f"\nSUMMARY: {passed} passed, {failed} failed, {skipped} skipped, "
+    print(f"\nSUMMARY: {passed} passed, {failed} failed, "
+          f"{policy_deviations} policy-deviation(s), {skipped} skipped, "
           f"{len(selected)} selected in {total:.1f}s")
     if args.report:
         Path(args.report).write_text(json.dumps({
             "base_url": args.base_url,
             "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "passed": passed, "failed": failed, "results": results,
+            "passed": passed, "failed": failed,
+            "policy_deviations": policy_deviations, "results": results,
         }, indent=2) + "\n")
     return 1 if failed else 0
 

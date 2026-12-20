@@ -937,13 +937,10 @@ def plans_rule4(ctx: Ctx):
     def do(day, slots, wanted_len):
         plan = ctx.ok_plan(day, slots)
         _validate_rule3(ctx, plan, day, slots, running, windows, releases)
+        # Rule 3 allows at most one upgrade per (deployment, package) and there are only
+        # 5 pairs and one running package; rule 4 forces the slot-filling count.
         expect_equal(len(plan["upgrades"]), wanted_len,
                      f"slots={slots} upgrades count (rule 4)")
-        # every upgrade uses a closing version (only 1.2.0/1.3.0 close this range and are
-        # released; 1.1.0 is newer but does not close)
-        for u in plan["upgrades"]:
-            expect_true(u["version"] in ("1.2.0", "1.3.0"),
-                        f"slots={slots} chose non-closing version {u['version']}")
         return plan
 
     do(0, 0, 0)
@@ -999,7 +996,8 @@ def plans_versions(ctx: Ctx):
                  "no released newer closing version -> no upgrade")
 
 
-@check("plans_order_and_policy_per_lead_ruling", "§14/lead ruling 7 planner policy")
+@check("plans_order_and_policy_per_lead_ruling", "§14/lead ruling 7 planner policy",
+       kind="policy")
 def plans_policy(ctx: Ctx):
     # Ordering: weight closed desc, then lower deployment_id, then package.
     _reset_with(ctx, _deps(

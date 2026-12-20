@@ -105,9 +105,11 @@ restart command. Exit code 0 = PASS, 1 = FAIL, 2 = service unreachable.
   exposures, scan/change records, idempotency responses), import replaces all state, invalid
   documents 422 and change nothing.
 * **§14 / metric**: separate checks for the lead-ruled planner policy
-  (`quarter_policy_matches_lead_ruling`), spec-level quarter consistency
-  (`quarter_model_consistency`), and loss ≤ §14 starting policy on the same seeded quarter
-  (`quarter_loss_not_worse_than_starting_policy`).
+  (`quarter_policy_matches_lead_ruling`, `plans_order_and_policy_per_lead_ruling` — reported
+  as `POLICY-DEVIATION` findings for lead/critic, not automatic spec FAILs), spec-level
+  quarter consistency (`quarter_model_consistency` — rules 3/4 and state, hard FAIL), and
+  loss ≤ §14 starting policy on the same seeded quarter
+  (`quarter_loss_not_worse_than_starting_policy`, hard FAIL), per lead refinement.
 
 ## Interpretation alignments (lead-rulings.md, commit 7aa9e43)
 

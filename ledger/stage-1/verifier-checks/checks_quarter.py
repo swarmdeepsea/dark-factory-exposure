@@ -589,7 +589,8 @@ def quarter_consistency(ctx: Ctx):
           f"starting-policy loss={res['loss_start']}")
 
 
-@check("quarter_policy_matches_lead_ruling", "§14/lead ruling 7 planner policy")
+@check("quarter_policy_matches_lead_ruling", "§14/lead ruling 7 planner policy",
+       kind="policy")
 def quarter_policy(ctx: Ctx):
     res = _run_quarter(ctx)
     mismatches = res["policy_mismatches"]
