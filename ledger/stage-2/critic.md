@@ -375,13 +375,20 @@ G2-01..G2-24, G2-26..G2-28 at API/browser-contract level, G2-30..G2-31, and a 28
 custom seeded quarter with starting-policy loss baseline. Still NOT exercised by shipped or
 verifier checks (critic focus):
 
-- **R2-01 [BLOCKER] Dashboard browser behaviour (G2-26..G2-29):** verifier
-  `s2_dashboard_http_surface` only fetches `/dashboard` and greps HTML/testids; it never
-  opens a browser to exercise token entry, error visibility/no-fleet, five summary values,
-  select filtering, refresh keeping token+filter, first-50 order, row package/version/due/
-  state precedence, ids with `.`/`:`/`-`/`_`, hiding before open, or narrow-width usability.
-  Shipped stage-2 sample only opens one ops happy path. Critic will run independent
-  Playwright desktop + narrow-width checks with screenshots.
+- **R2-01 (updated after W2-B `9ccd896`) — Dashboard browser behaviour (G2-26..G2-29):**
+  verifier now ships `dashboard_check_s2.py` (Playwright at 1440x900 and 390x844) covering
+  pre-open hidden fleet, invalid/team token error no-fleet, summary integers, first-50
+  ordered rows incl. punctuation ids, five ecosystem options, filters, refresh preserving
+  token+filter, failed refresh + recovery, preselect-before-open, horizontal control fit,
+  same-origin requests and console errors. Shipped stage-2 sample only covers one ops
+  happy path. Critic still performs an independent first-time-user clarity review at
+  desktop and narrow widths with screenshots (below).
+- **R2-05 (note to verifier, W2-B `9ccd896`):** `dashboard_check_s2.py` asserts no browser
+  console errors. Chromium emits console type=error for expected non-2xx `fetch` responses
+  (401 invalid token, 403 team token — required error states) and for the automatic
+  `/favicon.ico` 404. WIP snapshot run shows exactly those messages; the check should
+  filter expected failed-resource logs instead of failing any console error. Flagged to
+  verifier separately.
 - **R2-02 [MAJOR] Quarter loss on `world_2.make_quarter` defaults/largest:** verifier's
   quarter is a handcrafted 28-day 10-deployment 6-package quarter. Held scoring uses
   `world_2.make_quarter(seed)` (default 200/8/60/400/90; ecosystems, spellings, yanks,
