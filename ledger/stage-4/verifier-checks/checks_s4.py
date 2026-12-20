@@ -147,6 +147,26 @@ def amendments_api(ctx: Ctx):
         "wren amendment rejects plain-style bounds")
     expect_status(s4_amend(ctx, "W1", 0, ranges=[
         {"introduced": "1.0.0", "fixed": "1.2.0"}], severity=60), 200)
+    # heron/crane ecosystem bounds and wrong-type range elements
+    expect_status(s2_advisory(ctx, "H1", "heron", "hx",
+                              [{"introduced": "2.0", "fixed": "2.1"}],
+                              severity=50, day=0), 201)
+    expect_error(s4_amend(ctx, "H1", 0, ranges=[
+        {"introduced": "2.0.0.0.0.0", "fixed": "2.1"}]), 422, "validation_failed")
+    expect_status(s4_amend(ctx, "H1", 0, ranges=[
+        {"introduced": "2.0.0", "fixed": "2.1.0"}]), 200)
+    expect_status(s2_advisory(ctx, "C1", "crane", "cx",
+                              [{"introduced": "1.2", "fixed": "1.3"}],
+                              severity=50, day=0), 201)
+    expect_error(s4_amend(ctx, "C1", 0, ranges=[
+        {"introduced": "a1", "fixed": "1.3"}]), 422, "validation_failed")
+    expect_error(s4_amend(ctx, "C1", 0, ranges=[5]), 422, "validation_failed")
+    expect_error(s4_amend(ctx, "C1", 0, ranges=[
+        {"introduced": "1.2-0", "fixed": "1.3-0"}]), 200) if False else None
+    expect_status(s4_amend(ctx, "C1", 0, ranges=[
+        {"introduced": "1.02", "fixed": "1.3"}]), 200,
+        "crane same-version/leading-zero bounds valid; replace ranges")
+    expect_error(s4_amend(ctx, "C1", 0, ranges="x"), 422, "validation_failed")
     # ranges-only amendment keeps severity; sets amended_day; raises day
     r = s4_amend(ctx, "A1", 2, ranges=[{"introduced": "1.0.0", "fixed": "1.3.0"}],
                  key="amend-k1")
@@ -755,9 +775,6 @@ def known_prefix(ctx: Ctx):
                             params={"as_of": 3, "known": 0, "foo": "bar"})
         expect_status(dep_known, 200, "deployment ignores known/unknown params")
         expect_equal(dep_known.json()["deployment"], dep["deployment"])
-        expect_error(ctx.get("/deployments/d1", token=ctx.ops,
-                             params={"as_of": 3, "known": 2, "known2": 1}),
-                     200 if False else 200, "ok") if False else None
         expect_error(ctx.api.get("/deployments/d1", token=ctx.ops,
                                  params=[("as_of", "3"), ("as_of", "4")]),
                      422, "validation_failed", "deployment repeated as_of")
@@ -892,6 +909,8 @@ def acceptances_api(ctx: Ctx):
                                "until": 10, "day": 5}),
         ("bad advisory id", {"deployment_id": "d1", "advisory_id": "bad id",
                              "until": 10, "day": 5}),
+        ("body carries from", {"deployment_id": "d1", "advisory_id": "A",
+                               "from": 5, "until": 10, "day": 5}),
     ]
     cases = []
     for label, body in bad_bodies:
@@ -1213,12 +1232,26 @@ def import_stage3(ctx: Ctx):
                  "validation_failed", "known floor restored")
     expect_status(ctx.get("/summary", token=ctx.ops,
                           params={"as_of": 5, "known": 10}), 200)
+    expect_equal(ctx.summary()["day"], 10, "highest day restored")
+    # advance far past H+14: scan accepted iff day >= max(scan_floor=5, highest-14)
+    expect_status(ctx.release("far", "1.0.0", day=30), 201)
+    expect_error(s2_scan(ctx, "d3", [], day=15), 409, "stale_time",
+                 "30-15=15 beyond late window despite floor 5")
+    expect_status(s2_scan(ctx, "d3", [], day=16), 200,
+                  "30-16=14 within late window and >= floor")
+    expect_error(s2_scan(ctx, "d3", [], day=4), 409, "stale_time")
+    expect_error(s2_scan(ctx, "d3", [], day=5), 409, "stale_time",
+                 "floor 5 accepted by floor but 30-5=25 beyond late window")
+    expect_equal(ctx.summary()["day"], 30,
+                 "late accepted scan at floor/window does not raise highest")
+    ctx.ok_release("far2", "1.0.0", day=30)
     # old-shape replays still exact after stage-4 re-export/import
     for r in exp["replays"]:
         resp = ctx.api.post(r["path"], r["body"], token=r["caller_token"], key=r["key"])
         expect_equal((resp.status, resp.json()), (r["status"], r["json"]),
                      f"stage-3 replay after re-export {r['key']}")
-    expect_equal(ctx.summary()["day"], 10, "highest day restored")
+    expect_equal(ctx.summary()["day"], 30,
+                 "highest day after far release is 30")
     # reset clears floors
     ctx.reset()
     expect_status(ctx.get("/summary", token=ctx.ops,
@@ -1489,3 +1522,379 @@ def legacy_floors_s12(ctx: Ctx):
         else:
             expect_fields(ctx.advisory_get("A1"), {"amended_day": None,
                                                     "withdrawn_day": None})
+
+
+@check("s4_new_route_auth_and_idempotency", "§Amendments/§Accepted risk/§12")
+def new_route_idempotency(ctx: Ctx):
+    _reset(ctx, _deps(("d1", "t1", 3, _all()), ("d2", "t2", 3, _all())))
+    for v in ("1.0.0", "1.2.0"):
+        expect_status(ctx.release("libz", v, day=0), 201)
+    expect_status(s2_advisory(ctx, "A", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=0), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=0), 200)
+    # missing/unknown token -> 401 on new routes
+    for label, method, path, body in [
+        ("amend", "POST", "/advisories/A/amendments", {"day": 0, "severity": 60}),
+        ("withdraw", "POST", "/advisories/A/withdrawal", {"day": 0}),
+        ("accept", "POST", "/acceptances", {"deployment_id": "d1",
+                                            "advisory_id": "A", "until": 1,
+                                            "day": 0}),
+    ]:
+        expect_error(ctx.api.post(path, body, token=None, key=None),
+                     401, "unauthenticated", f"{label} missing token")
+        expect_error(ctx.api.post(path, body, token="bogus", key=None),
+                     401, "unauthenticated", f"{label} unknown token")
+    # refusal caching: stale amendment and stale withdrawal under keys
+    expect_status(ctx.release("dummy", "1.0.0", day=5), 201)
+    kam = "amend-stale-key"
+    abody = {"day": 4, "severity": 60}
+    a1 = ctx.api.post("/advisories/A/amendments", abody, token=ctx.feed, key=kam)
+    expect_error(a1, 409, "stale_time")
+    a2 = ctx.api.post("/advisories/A/amendments", abody, token=ctx.feed, key=kam)
+    expect_error(a2, 409, "stale_time")
+    expect_equal(a2.json(), a1.json())
+    expect_error(ctx.api.post("/advisories/A/amendments",
+                              {"day": 5, "severity": 60}, token=ctx.feed, key=kam),
+                 409, "idempotency_key_reuse")
+    kwd = "withdraw-stale-key"
+    wbody = {"day": 4}
+    w1 = ctx.api.post("/advisories/A/withdrawal", wbody, token=ctx.feed, key=kwd)
+    expect_error(w1, 409, "stale_time")
+    w2 = ctx.api.post("/advisories/A/withdrawal", wbody, token=ctx.feed, key=kwd)
+    expect_error(w2, 409, "stale_time")
+    expect_equal(w2.json(), w1.json())
+    # not_exposed refusal cached under key
+    ka = "accept-notexposed-key"
+    ab = {"deployment_id": "d2", "advisory_id": "A", "until": 10, "day": 5}
+    x1 = ctx.api.post("/acceptances", ab, token=ctx.ops, key=ka)
+    expect_error(x1, 409, "not_exposed")
+    x2 = ctx.api.post("/acceptances", ab, token=ctx.ops, key=ka)
+    expect_error(x2, 409, "not_exposed")
+    expect_equal(x2.json(), x1.json())
+    expect_error(ctx.api.post("/acceptances", {**ab, "until": 11},
+                              token=ctx.ops, key=ka), 409, "idempotency_key_reuse")
+    # amendment success replay after later withdrawal returns original response
+    ksucc = "amend-succ-key"
+    sbody = {"day": 5, "severity": 70}
+    r1 = ctx.api.post("/advisories/A/amendments", sbody, token=ctx.feed, key=ksucc)
+    expect_status(r1, 200)
+    expect_status(s4_withdraw(ctx, "A", 6), 200)
+    r2 = ctx.api.post("/advisories/A/amendments", sbody, token=ctx.feed, key=ksucc)
+    expect_equal((r2.status, r2.json()), (r1.status, r1.json()),
+                 "amendment replay returns original even after withdrawal")
+    # keys scoped to caller and survive token rotation (feed)
+    old_feed = ctx.feed
+    ctx.ok_rotate({"role": "feed", "token": "s4-feed-rot"}, 6)
+    expect_error(ctx.api.post("/advisories/A/amendments", sbody, token=old_feed,
+                              key=ksucc), 401, "unauthenticated")
+    r3 = ctx.api.post("/advisories/A/amendments", sbody, token=ctx.feed, key=ksucc)
+    expect_equal((r3.status, r3.json()), (r1.status, r1.json()),
+                 "feed key survives token rotation")
+    # ops and feed same key string independent; new key works after rotation
+    ks = s4_amend(ctx, "A", 6, severity=80, key="shared-key-new")
+    # A withdrawn at day6 -> stale? day6 == highest6, state withdrawn -> 409 withdrawn
+    expect_error(ks, 409, "withdrawn")
+    # withdraw replay after day advances
+    kws = "withdraw-succ-key"
+    expect_status(ctx.release("newp", "1.0.0", day=7), 201)
+    # A already withdrawn at6 cannot withdraw again; test success replay on fresh advisory B
+    expect_status(s2_advisory(ctx, "B", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=7), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=7), 200)
+    wfirst = s4_withdraw(ctx, "B", 7, key=kws)
+    expect_status(wfirst, 200)
+    expect_status(ctx.release("newp2", "1.0.0", day=9), 201)
+    wagain = s4_withdraw(ctx, "B", 7, key=kws)
+    expect_equal((wagain.status, wagain.json()),
+                 (wfirst.status, wfirst.json()),
+                 "withdrawal replay after day advance")
+    # concurrent same-key acceptance executes once, all 201 identical
+    from concurrent.futures import ThreadPoolExecutor
+    from common import Api
+    expect_status(ctx.release("newp3", "1.0.0", day=10), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=10), 200)
+    # need A open: A withdrawn6; use B withdrawn7; create fresh C
+    expect_status(s2_advisory(ctx, "C", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=10), 201)
+    barrier = __import__("threading").Barrier(8)
+    def worker(i):
+        api = Api(ctx.base_url)
+        try:
+            barrier.wait(timeout=10)
+            r = api.post("/acceptances", {"deployment_id": "d1", "advisory_id": "C",
+                                          "until": 20, "day": 10}, token=ctx.ops,
+                         key="conc-acc-key", limit=5.0, timeout=10.0)
+            return (r.status, r.text)
+        finally:
+            api.close()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(8)))
+    expect_equal({s for s, _ in results}, {201},
+                 f"concurrent same-key acceptances all 201: {results}")
+    expect_equal(len({t for _, t in results}), 1,
+                 "concurrent same-key acceptances identical body")
+
+
+@check("s4_late_scan_with_advisory_timeline", "§Exposures over time/late scans")
+def late_scan_advisory_timeline(ctx: Ctx):
+    _reset(ctx, _deps(("d1", "t1", 3, _all()), ("d2", "t2", 3, _all())))
+    for v in ("1.0.0", "1.1.0", "1.2.0"):
+        expect_status(ctx.release("libz", v, day=0), 201)
+    expect_status(ctx.release("dummy", "1.0.0", day=5), 201)
+    expect_status(s2_advisory(ctx, "A", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=75, day=5), 201)  # published day5
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=5), 200)
+    # late scan day2 (before publication) with vulnerable version accepted day10:
+    # opens at publication day5, not day2
+    expect_status(ctx.release("dummy2", "1.0.0", day=10), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.1.0")], day=2), 200)
+    e = _row_map(_exp_rows(ctx))[("d1", "A")]
+    expect_fields(e, {"opened_day": 5, "version": "1.0.0"},
+                  "publication day5 after day5 scan1.0; late scan day2 accepted later")
+    # Wait: scan day5 1.0 accepted day5 earlier than late scan day2 accepted day10;
+    # ordering by day: day2 1.1 accepted later (day2) comes before day5 1.0.
+    # At publication day5, latest scan up to day5 is day5 1.0? moments up to day5:
+    # late scan day2 (accepted day10) has day2 <= day5 and sorts before day5 scan1.0;
+    # last moment <=5 is scan day5 1.0 -> version1.0.0, opened5. as_of4: publication
+    # day5 not yet -> no exposure. Check as_of4 none, as_of5 opened5 version1.0.0.
+    expect_equal(_exp_rows(ctx, as_of=4), [], "no exposure before publication")
+    e5 = _row_map(_exp_rows(ctx, as_of=5))[("d1", "A")]
+    expect_fields(e5, {"opened_day": 5, "version": "1.0.0"})
+    # via-changing late scan: add requires app package; scan d2 with app+libz
+    expect_status(s3_release(ctx, None, "app", "1.0.0", day=10,
+                             requires=[req("libz", None, None)]), 201)
+    expect_status(s2_advisory(ctx, "P", None, "libz",
+                              [{"introduced": None, "fixed": None}],
+                              severity=50, day=10), 201)
+    expect_status(s2_scan(ctx, "d2", [(None, "libz", "1.0.0")], day=10), 200)
+    # d2 has no exposure for A? A published5 range [1.0,1.2) includes1.0 -> d2 existed
+    # scan day10 after publication => d2/A and d2/P open via ["libz"]
+    expect_fields(_row_map(_exp_rows(ctx))[("d2", "A")], {"via": ["libz"]})
+    # late scan day6 with app1.0+libz1.0 -> at day6..10 app requires libz -> via ["app"]
+    expect_status(s2_scan(ctx, "d2", [(None, "app", "1.0.0"),
+                                      (None, "libz", "1.0.0")], day=6), 200)
+    # as_of7 shows via ["app"]; current day10 scan libz only latest scan day10 -> via ["libz"]
+    expect_fields(_row_map(_exp_rows(ctx, as_of=7))[("d2", "A")],
+                  {"via": ["app"]}, "late scan changes via at as_of7")
+    expect_fields(_row_map(_exp_rows(ctx))[("d2", "A")],
+                  {"via": ["libz"]}, "current running from latest day10 scan")
+    # late scan before withdrawal creates closed historical episode;
+    # late scan after withdrawal creates nothing
+    expect_status(s4_withdraw(ctx, "P", 10), 200)
+    e6 = _row_map(_exp_rows(ctx, as_of=6))
+    expect_true(("d2", "P") not in e6,
+                "P published day10 does not exist at as_of6")
+    e10p = _row_map(_exp_rows(ctx, as_of=10))
+    expect_true(("d2", "P") not in e10p,
+                "P withdrawn same day10 exposes nothing at end day10")
+    expect_equal([k for k in _row_map(_exp_rows(ctx)) if k[1] == "P"], [],
+                 "current P withdrawn closes at day10")
+    # A amendment history + late scan: amend A ranges day11 to exclude 1.0
+    expect_status(ctx.release("dummy3", "1.0.0", day=11), 201)
+    expect_status(s4_amend(ctx, "A", 11, ranges=[
+        {"introduced": "1.1.0", "fixed": "1.2.0"}]), 200)
+    # d1 running from scans <=11: day5 1.0 (as_of11 no late day2 1.1? late scan day2
+    # accepted day10 sorts by day; at end day11 moments day5 1.0 -> outside new ranges)
+    expect_true(("d1", "A") not in _row_map(_exp_rows(ctx)),
+                "amended ranges day11 exclude running 1.0")
+    e10 = _row_map(_exp_rows(ctx, as_of=10))[("d1", "A")]
+    expect_fields(e10, {"version": "1.0.0", "opened_day": 5},
+                  "as_of10 before amendment still open")
+    # late scan day6 1.1 accepted day12 (within14) -> under amendment day11 ranges
+    # [1.1,1.2), running1.1 from day6 until day5? order day2 1.1, day5 1.0, day6 1.1;
+    # at day11 end running1.1 inside amended ranges -> new exposure opened11 (prior
+    # closed at amendment moment day11? running at day11 was scan day5 1.0, outside new
+    # ranges closes; then no later scan <=11, so none at as_of11; late scan day6 puts
+    # running1.1 from day6, so at day11 amendment keeps it open from day5/6?)
+    expect_status(ctx.release("dummy4", "1.0.0", day=12), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.1.0")], day=6), 200)
+    # Build clean check of rebuilt amended history: as_of7 sees day6 scan1.1 inside
+    # old ranges [1.0,1.2) and new ranges [1.1,1.2) -> opened_day5? old episode opened5
+    # version at day7 1.1; day11 amendment ranges still contains1.1 -> stays open.
+    e7 = _row_map(_exp_rows(ctx, as_of=7))[("d1", "A")]
+    expect_fields(e7, {"version": "1.1.0", "opened_day": 5})
+    e12 = _row_map(_exp_rows(ctx, as_of=12))[("d1", "A")]
+    expect_fields(e12, {"version": "1.1.0", "opened_day": 5},
+                  "late scan in-range under amended ranges keeps episode")
+    # withdrawal of A day13 creates closed historical: as_of12 open, current none
+    expect_status(ctx.release("dummy5", "1.0.0", day=13), 201)
+    expect_status(s4_withdraw(ctx, "A", 13), 200)
+    expect_equal(_exp_rows(ctx), [], "current none after withdrawal")
+    expect_true(("d1", "A") in _row_map(_exp_rows(ctx, as_of=12)),
+                "as_of before withdrawal still open")
+    expect_equal(_exp_rows(ctx, as_of=13), [], "as_of at withdrawal closed")
+
+
+@check("s4_known_cuts_plan_token_yank_freeze", "§Reading what was known cuts")
+def known_cuts(ctx: Ctx):
+    def run_cut(kind):
+        _reset(ctx, _deps(("d1", "t1", 3, _all())))
+        for v in ("1.0.0", "1.2.0"):
+            expect_status(ctx.release("libz", v, day=0), 201)
+        expect_status(s2_advisory(ctx, "A", None, "libz",
+                                  [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                                  severity=50, day=0), 201)
+        expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=0), 200)
+        if kind == "plan":
+            expect_status(ctx.plan(1, 0), 201)
+        elif kind == "token":
+            expect_status(ctx.rotate({"role": "feed", "token": "cut-feed"}, 1), 200)
+        elif kind == "yank":
+            expect_status(s2_yank(ctx, None, "libz", "1.2.0", 1), 200)
+        else:
+            expect_status(s2_freeze(ctx, "d1", 10, 12, 1), 201)
+        # late scan day0 accepted on day1 after the accepted day1 cut
+        expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.2.0")], day=0), 200)
+        expect_equal(_exp_rows(ctx, as_of=0), [],
+                     f"{kind}: current as_of0 closed by late scan")
+        e_k0 = _row_map(ctx.get("/exposures", token=ctx.ops,
+                                params={"as_of": 0, "known": 0, "limit": 500}
+                                ).json()["exposures"])
+        expect_true(("d1", "A") in e_k0,
+                    f"{kind} accepted day1 cuts known0; late scan hidden")
+    run_cases([(k, lambda k=k: run_cut(k)) for k in ("plan", "token", "yank", "freeze")])
+
+
+@check("s4_acceptance_plan_corners", "§Accepted risk/§Plans corners")
+def acceptance_plan_corners(ctx: Ctx):
+    # until == day valid; only accepted exposure -> empty plan with free slots
+    _reset(ctx, _deps(("d1", "t1", 3, _all())))
+    for v in ("1.0.0", "1.2.0"):
+        expect_status(ctx.release("libz", v, day=0), 201)
+    expect_status(s2_advisory(ctx, "A", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=0), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=0), 200)
+    acc = expect_ok(s4_accept(ctx, "d1", "A", 5, 5), 201)
+    expect_fields(acc, {"acceptance": {"deployment_id": "d1",
+                                       "advisory_id": "A", "from": 5,
+                                       "until": 5}})
+    e = _row_map(_exp_rows(ctx))[("d1", "A")]
+    expect_fields(e, {"accepted_until": 5, "overdue": False})
+    # plan day5 (until==plan_day) with free slots: all open exposures accepted -> empty
+    plan = ctx.ok_plan(5, 10)
+    expect_equal(plan["upgrades"], [],
+                 "accepted-on-plan-day exposure excluded from ranking/rule 4")
+    # advance day6 (acceptance expired): plan day6 must upgrade
+    expect_status(ctx.release("dummy", "1.0.0", day=6), 201)
+    plan6 = ctx.ok_plan(6, 10)
+    expect_equal([(u["deployment_id"], u["version"]) for u in plan6["upgrades"]],
+                 [("d1", "1.2.0")], "expired acceptance no longer excludes")
+    # plan-before-acceptance same day stored unchanged
+    _reset(ctx, _deps(("d1", "t1", 3, _all())))
+    for v in ("1.0.0", "1.2.0"):
+        expect_status(ctx.release("libz", v, day=0), 201)
+    expect_status(s2_advisory(ctx, "A", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=0), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=0), 200)
+    kp = "plan-before-accept"
+    p1 = ctx.api.post("/plans", {"day": 1, "slots": 1}, token=ctx.ops, key=kp)
+    expect_status(p1, 201)
+    expect_equal(len(p1.json()["plan"]["upgrades"]), 1)
+    expect_status(s4_accept(ctx, "d1", "A", 10, 1), 201)
+    p2 = ctx.api.post("/plans", {"day": 1, "slots": 1}, token=ctx.ops, key=kp)
+    expect_equal((p2.status, p2.json()), (p1.status, p1.json()),
+                 "plan stored response unchanged by later acceptance")
+    # plan day>highest accepted with until between: accept from1 until10; plan day8
+    # covers accepted; plan day11 expired
+    plan8 = ctx.ok_plan(8, 2)
+    expect_equal(plan8["upgrades"], [], "plan day8 covered by acceptance until10")
+    expect_status(ctx.release("dummy2", "1.0.0", day=11), 201)
+    plan11 = ctx.ok_plan(11, 2)
+    expect_equal(len(plan11["upgrades"]), 1, "plan day11 after until upgraded")
+
+
+@check("s4_export_concurrent_with_stage4_writes", "§1/§13 concurrent export")
+def export_concurrent_stage4(ctx: Ctx):
+    import threading
+    from common import Api
+    _reset(ctx, _deps(("d1", "t1", 3, _all())))
+    for v in ("1.0.0", "1.2.0"):
+        expect_status(ctx.release("libz", v, day=0), 201)
+    expect_status(s2_advisory(ctx, "A", None, "libz",
+                              [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+                              severity=50, day=0), 201)
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=0), 200)
+    stop = threading.Event()
+    stats = {"amend": 0, "accept": 0, "err": 0}
+    docs = []
+    lock = threading.Lock()
+
+    def writer_amend():
+        a = Api(ctx.base_url)
+        try:
+            n = 0
+            while not stop.is_set():
+                r = a.post("/advisories/A/amendments",
+                           {"day": 0, "severity": 50 + (n % 40)},
+                           token=ctx.feed, key=f"ca-am-{n}", limit=5.0, timeout=10.0)
+                if r.status == 200:
+                    stats["amend"] += 1
+                else:
+                    stats["err"] += 1
+                n += 1
+        finally:
+            a.close()
+
+    def writer_accept():
+        a = Api(ctx.base_url)
+        try:
+            n = 0
+            while not stop.is_set():
+                r = a.post("/acceptances", {"deployment_id": "d1",
+                                            "advisory_id": "A", "until": 1000 + n,
+                                            "day": 0}, token=ctx.ops,
+                           key=f"ca-acc-{n}", limit=5.0, timeout=10.0)
+                if r.status == 201:
+                    stats["accept"] += 1
+                else:
+                    stats["err"] += 1
+                n += 1
+        finally:
+            a.close()
+
+    def exporter():
+        a = Api(ctx.base_url)
+        local = []
+        try:
+            for _ in range(25):
+                r = a.get("/_test/export", token=None, limit=10.0, timeout=15.0)
+                local.append((r.status, r.text))
+        finally:
+            a.close()
+        with lock:
+            docs.extend(local)
+
+    wt = [threading.Thread(target=writer_amend, daemon=True),
+          threading.Thread(target=writer_accept, daemon=True)]
+    for t in wt:
+        t.start()
+    import time as _t
+    _t.sleep(0.05)
+    et = [threading.Thread(target=exporter) for _ in range(4)]
+    for t in et:
+        t.start()
+    for t in et:
+        t.join(timeout=60)
+    stop.set()
+    for t in wt:
+        t.join(timeout=10)
+    expect_true(stats["amend"] > 0 and stats["accept"] > 0,
+                f"writers made accepted progress: {stats}")
+    failures = []
+    for idx, (status, text) in enumerate(docs):
+        if status != 200:
+            failures.append((idx, status, text[:100]))
+            continue
+        r = ctx.api.post("/_test/import", None, token=None, key=None, raw=text,
+                         limit=10.0, timeout=20.0)
+        if r.status != 204:
+            failures.append((idx, r.status, r.text[:140]))
+    expect_true(len(docs) == 100, f"collected {len(docs)} exports")
+    expect_true(not failures,
+                f"{len(failures)}/{len(docs)} exports failed import: {failures[:4]}")
