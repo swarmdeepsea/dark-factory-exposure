@@ -441,4 +441,121 @@ obeys stage-1 rules 3/4 as modified (released/non-yanked/newer/windowed/non-froz
 deployment+package/cost<=slots) and both component changes contribute: newest target alone
 -50.62%, grouping alone -54.94%, combined -58.91% across seeds 1..5 (per-seed -46.6% to
 -71.7%). All four reference policies passed `world_2.World` rule checks and `world_2.audit`
-on every seed run. Build losses vs this baseline will be appended after handoff.
+on every seed run.
+
+### Committed build `6c7a6bee7691123f9356029a7875d1dfd77e0df6` vs stage-2 starting policy
+
+Measured independently from the committed Docker image (`run_http_metric_stage2.py --docker`
+on `seats/critic/snapshots/s2-6c7a6be/stage-2`, `world_2.World` + `audit`) on the identical
+`world_2.make_quarter(seed)` default quarters (200 deployments, 8 teams, 60 packages in
+four ecosystems, 400 advisories, 90 days, yanks/freezes/spellings/slots 18/6):
+
+| seed | §14 stage-2 starting policy | build 6c7a6be | difference | reduction |
+|---:|---:|---:|---:|---:|
+| 1 | 86,292,676 | 46,092,421 | 40,200,255 | 46.59% |
+| 2 | 33,545,621 | 15,293,024 | 18,252,597 | 54.41% |
+| 3 | 54,541,659 | 20,301,198 | 34,240,461 | 62.78% |
+| 4 | 59,667,185 | 16,867,838 | 42,799,347 | 71.73% |
+| 5 | 59,748,301 | 22,178,002 | 37,570,299 | 62.88% |
+| 6 | 34,049,282 | 14,996,112 | 19,053,170 | 55.96% |
+| 7 | 57,393,453 | 26,052,685 | 31,340,768 | 54.61% |
+| 8 | 53,939,735 | 19,524,039 | 34,415,696 | 63.80% |
+| 9 | 52,283,873 | 20,626,202 | 31,657,671 | 60.55% |
+| 10 | 65,760,618 | 22,666,189 | 43,094,429 | 65.53% |
+| **total** | **557,222,403** | **224,597,710** | **332,624,693** | **59.69%** |
+
+- Build losses equal the independent reference slot-group+newest policy exactly on all 10
+  seeds (and reproduce the WIP-run seed 1..5 values exactly); mean held-score formula
+  `100*(start-loss)/start` over these 10 sample quarters = **59.88/100**.
+- 10 full quarters = ~60k HTTP calls; slowest request 0.128 s (limit 1 s); all passed
+  `world_2.World` rule checks and `world_2.audit`.
+- **Single highest-value change:** slot-aware group selection with the newest non-yanked
+  closing target (shared-slot group greedy, weight closed descending per lead ruling 4);
+  -59.69% total vs the stage-2 starting policy, already implemented in `6c7a6be`.
+
+## Review of committed revision 6c7a6bee7691123f9356029a7875d1dfd77e0df6
+
+- **Scope/cleanliness:** `git diff 81466f5..6c7a6be -- stage-1` is empty (stage-1 frozen
+  untouched). `stage-2/` contains 9 files (Dockerfile, RUN.md, app.py, dashboard.py,
+  service.py, state.py, store.py, validation.py, versions.py), no `.git`, no data dir,
+  no `__pycache__` in commit. `ledger/stage-2/decisions.md` records choices.
+- **Changes since my WIP snapshot:** only `state.py` (removed dead variable; reject plan
+  replay upgrades naming a yanked release) and `store.py` (stage-2 export v2 compressed
+  `gzip+base64` document built/serialized under lock; compact plan idempotency responses
+  restored on import; strict stage-1 format acceptance). Reviewed both:
+  `_compact_events` only omits responses equal to `{"plan": event.plan}` and
+  `_expand_events` restores the exact response; frozen stage-1 old-shape plan responses
+  are not equal to widened plan payloads and stay verbatim; compressed parse validates
+  exact shape/encoding/base64/sha256/gzip/JSON/payload/highest_day/replay atomically.
+- **Independent probes on committed snapshot (all PASS):**
+  - *Live stage-1 → stage-2 upgrade:* played 6 days of a `world_1.make_quarter` quarter
+    against frozen stage-1 service, exported, imported into stage-2 (`204`), continued
+    the same quarter to day 15 against stage-2 under `world_1.World` + `audit`; last
+    cached plan response replayed exactly before and after a stage-2 compressed
+    export/import; GETs carry `ecosystem: "plain"`; plain yank 200 / freeze 201 work.
+  - *Compressed export under concurrent writes:* 8 writer threads + 4 exporter threads,
+    128 exports; all had exact v2 envelope, valid base64/gzip JSON, matching sha256 of
+    compressed bytes, 0 failures; importing the last export returned 204.
+  - *Edge probes for verifier first-run failures:* explicit `ecosystem: null` on
+    release/advisory/scan/yank -> 422; wren advisory range with `introduced: null` -> 201
+    (valid per spec); heron release `"2"` -> 201 (matches `world_2.order`); crane
+    `1.2A < 1.2a` matches `world_2` ASCII string order; yank wren `"1.0"` -> 422
+    (invalid wren grammar before state); freeze day5 from5 until6 -> 201 and from1 day5
+    -> 422. Earlier WIP-shared code paths also verified: zero-weight shared-slot rule-4
+    plan, yank alternate-spelling response, yank duplicate/unknown, freeze ownership 404,
+    ecosystem filter empty/bad/repeated 422 + unknown query ignored.
+  - *Verifier first run 78/91 failures:* all traced to verifier check-side bugs (scan
+    helper omitted explicit null ecosystem; wren null range bound wrongly expected
+    invalid; heron single-number release wrongly expected invalid; crane uppercase-order
+    self-check reversed; mixed shared-slot check forgot a deployment running an older
+    version can join a newer same-version group for one slot; yank wren invalid version
+    expected 409; freeze test used `from < day`; fixture/helper tuple/response-shape
+    bugs). Verifier fixed its checks in `dc5dd4f`; rerun `verifier-s2-03.log`: **91
+    passed, 0 failed, 0 policy deviations**; timing S2 PASS; dashboard PASS.
+- **No BLOCKER or MAJOR product findings on `6c7a6be`.**
+
+### Dashboard first-time-user review (committed `6c7a6be`)
+
+Tool: `seats/critic/review_dashboard_s2.py` on the committed snapshot, Playwright Chromium
+at desktop 1440x900 and narrow 390x844, seeded with 12 deployments / 120 exposures in all
+four ecosystems, all three states, >50 rows, and punctuation ids
+(`d.1:a-b_c`, `A.1:x-y_z`). Screenshots + JSON:
+`/Users/safwaan/dark-factory/seats/critic/ui-s2-6c7a6be/` (`desktop-*.png`,
+`narrow-*.png`, `report.json`).
+
+Every state named in the requirements is clear and works at both widths:
+- Initial: token input, Open fleet, Refresh, ecosystem select visible; 0 summary/exposure
+  elements visible; error hidden.
+- Invalid/non-ops token: red `dashboard-error` with a message; 0 summary/exposure visible;
+  later success hides error; failed refresh clears fleet; recovery restores.
+- Ops load: five summary values match `GET /summary` exactly as plain integers; exposures
+  container has exactly the first 50 rows in API order; package (`ecosystem package`),
+  stored version, decimal `fix_by`, and state (`exploited` > `overdue` > `open`) match;
+  all three states present; punctuation testids exact.
+- Ecosystem select: exactly values `""`, `plain`, `wren`, `heron`, `crane`; each filter
+  matches `GET /exposures?ecosystem=...` first 50 in order (plain 48, wren 24, heron 24,
+  crane 24 rows in the seeded set).
+- Refresh keeps token and selected filter, reflects server-side state change; empty fleet
+  shows zero summary values and "No open exposures match this filter."
+- All network requests same-origin (no external hosts); zero uncaught page errors; no
+  horizontal overflow and no clipped summary/exposure elements at 1440 or 390 (->
+  `layout.scrollWidth == innerWidth`, `clipped: []`).
+
+Visual review of screenshots: clean, readable layout; summary cards, state badges and
+row id line are clear; narrow layout stacks labelled fields with no overflow. Minor
+usability observations (optional, none break a requirement):
+- **U2-01 [MINOR]** Error text surfaces the raw API phrase (`unknown token` for a bad
+  token, `caller may not make this request` for a team token) rather than saying the
+  pasted token is not the operations token; the header says "Enter the operations token",
+  so it is understandable but could be friendlier. Screenshot:
+  `ui-s2-6c7a6be/desktop-error.png`, `narrow-error.png`.
+- **U2-02 [MINOR]** The row-count note says "50 exposures shown" while the Open exposures
+  card above shows 120; the hint says "Shows the first 50 open exposures…", so this is
+  clarified, though "first 50 of 120" would be less ambiguous. Screenshot:
+  `ui-s2-6c7a6be/desktop-loaded-viewport.png`.
+- **U2-03 [MINOR]** No inline favicon, so browsers request `/favicon.ico` (404 console
+  noise only; not user-visible; verifier now ignores favicon/failed-resource console
+  entries).
+
+**Critic verdict on `6c7a6bee7691123f9356029a7875d1dfd77e0df6`: CLEAR.** No open BLOCKER
+or MAJOR findings; the three MINOR dashboard polish notes above are optional.
