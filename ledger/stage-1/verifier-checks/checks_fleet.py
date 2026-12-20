@@ -5,8 +5,8 @@ import copy
 
 from common import (FEED, OPS, SCANNER, TEAM_TOKENS, CheckFailure, Ctx,
                     default_deployments, default_reset, expect_equal, expect_error,
-                    expect_fields, expect_status, expect_true, make_reset, named,
-                    run_cases)
+                    expect_fields, expect_ok, expect_status, expect_true, make_reset,
+                    named, run_cases)
 from registry import check
 
 
@@ -601,7 +601,9 @@ def exposures_listing(ctx: Ctx):
         "d15/A1", [p for p in full_pairs if p > ("d15", "A1")], "nonexistent")))
     cases.append(("after end", lambda: after_case("zzz/zzz", [], "end")))
     cases.append(("after combined with limit", lambda: (
-        lambda r: (expect_equal(pairs(r), full_pairs[2:4], "after+limit"),
+        lambda r: (expect_equal(pairs(r),
+                                [p for p in full_pairs if p > ("d10", "A2")][:2],
+                                "after+limit"),
                    expect_fields(r, {"has_more": True})))(ctx.exposures(
             after="d10/A2", limit=2))))
 
@@ -831,7 +833,9 @@ def _validate_rule3(ctx: Ctx, plan: dict, day: int, slots: int,
     seen = set()
     for u in upgrades:
         expect_true(isinstance(u, dict), f"upgrade is object: {u!r}")
-        expect_fields(u, {"deployment_id": str, "package": str, "version": str}, "upgrade")
+        for field in ("deployment_id", "package", "version"):
+            expect_true(isinstance(u.get(field), str),
+                        f"upgrade {field} must be a string: {u!r}")
         d, pkg, v = u["deployment_id"], u["package"], u["version"]
         expect_true(d in running, f"upgrade for unknown deployment {d}")
         expect_true(day % 7 in windows[d],

@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 
 from common import (FEED, OPS, SCANNER, TEAM_TOKENS, CheckFailure, Ctx,
-                    default_reset, expect_equal, expect_error, expect_fields,
+                    default_reset, expect_equal, expect_error, expect_fields, expect_ok,
                     expect_status, expect_true, make_reset, run_cases)
 from registry import check
 
@@ -285,7 +285,8 @@ def auth_missing_unknown(ctx: Ctx):
             ("missing", None, None),
             ("unknown", "not-a-real-token", None),
             ("basic scheme", None, "Basic abc"),
-            ("bearer empty", None, "Bearer "),
+            ("bearer empty", None, "Bearer"),
+            ("other scheme", None, "Token abc"),
             ("token wrong case", "OPS-TOKEN-WRONG", None),
         ]
         for label, tok, header in cases:
@@ -684,7 +685,7 @@ def advisories_valid(ctx: Ctx):
     }, "GET advisory A1")
     # Package need not have a release yet.
     expect_status(ctx.advisory("A-no-release", "not-yet-released",
-                               [{"introduced": None, "fixed": None}]), 201,
+                               [{"introduced": None, "fixed": None}], day=3), 201,
                   "advisory for unreleased package")
     # Range boundary forms are valid: null introduced / null fixed / both null
     for i, r in enumerate([{"introduced": None, "fixed": "2.0.0"},
@@ -791,7 +792,7 @@ def advisories_invalid(ctx: Ctx):
     for label, body in bad:
         cases.append((label, lambda body=body: expect_error(
             ctx.post("/advisories", body, token=ctx.feed), 422, "validation_failed", label)))
-    for ver in ["1.2", "01.2.3", "v1.0.0", "", "1.2.3.4", 5, None]:
+    for ver in ["1.2", "01.2.3", "v1.0.0", "", "1.2.3.4", 5, True]:
         for field in ("introduced", "fixed"):
             r = _range()
             r[field] = ver

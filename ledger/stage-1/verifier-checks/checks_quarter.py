@@ -369,8 +369,9 @@ def _validate_plan(model: Model, day: int, slots: int, plan: dict,
     seen = set()
     for u in upgrades:
         expect_true(isinstance(u, dict), f"day {day}: upgrade not object: {u!r}")
-        expect_fields(u, {"deployment_id": str, "package": str, "version": str},
-                      f"day {day} upgrade shape")
+        for field in ("deployment_id", "package", "version"):
+            expect_true(isinstance(u.get(field), str),
+                        f"day {day}: upgrade {field} must be a string: {u!r}")
         dep, pkg, target = u["deployment_id"], u["package"], u["version"]
         expect_true(dep in model.settings, f"day {day}: unknown deployment {dep}")
         win = model.settings[dep]["windows"]
@@ -462,14 +463,18 @@ def _run_quarter(ctx: Ctx) -> dict:
     began_service: dict[tuple[str, str], int] = {}
     loss_service = 0
     policy_mismatches: list[str] = []
+    highest = 0
 
-    def report_changes(day: int) -> None:
+    def report_changes(day: int) -> bool:
+        scanned = False
         for dep in sorted(service_truth):
             if model.reported.get(dep) != service_truth[dep]:
                 pkgs = service_truth[dep]
                 resp = ctx.scan(dep, {p: pkgs[p] for p in sorted(pkgs)}, day)
                 expect_status(resp, 200, f"day {day} scan {dep}")
                 model.scan(dep, dict(pkgs), day)
+                scanned = True
+        return scanned
 
     for day in range(len(quarter["days"])):
         ev = quarter["days"][day]
@@ -483,7 +488,7 @@ def _run_quarter(ctx: Ctx) -> dict:
                           f"day {day} release response")
             model.add_release(rel["package"], rel["version"])
         for adv in ev["advisories"]:
-            body = {k: v for k, v in adv.items() if k != "day"}
+            body = {**{k: v for k, v in adv.items() if k != "day"}, "day": day}
             resp = ctx.post("/advisories", body, token=ctx.feed)
             expect_status(resp, 201, f"day {day} advisory {adv['advisory_id']}")
             expect_fields(resp.json(), {"advisory": {
@@ -518,7 +523,10 @@ def _run_quarter(ctx: Ctx) -> dict:
                 else:
                     service_truth[dep][pkg] = v
         # scanner reports truth changed since last scan
-        report_changes(day)
+        scanned_today = report_changes(day)
+        if (ev["releases"] or ev["advisories"] or ev["exploited"] or ev["changes"]
+                or ev["tokens"] or scanned_today):
+            highest = day
 
         # check deployments
         for dep in sorted(model.settings):
@@ -535,15 +543,15 @@ def _run_quarter(ctx: Ctx) -> dict:
                 expect_fields(got, want, f"day {day} deployment {dep}")
             except CheckFailure as exc:
                 raise CheckFailure(f"day {day}: {exc}") from None
-        # check exposures (paginated) and summary
-        expected_rows = model.exposures(day)
+        # check exposures (paginated) and summary as of the highest accepted day
+        expected_rows = model.exposures(highest)
         got_rows = _paginate_exposures(ctx, limit=3)
         try:
             expect_equal(got_rows, expected_rows, f"day {day} exposures")
         except CheckFailure as exc:
             raise CheckFailure(f"day {day}: {exc}") from None
         try:
-            expect_fields(ctx.summary(), model.summary(day), f"day {day} summary")
+            expect_fields(ctx.summary(), model.summary(highest), f"day {day} summary")
         except CheckFailure as exc:
             raise CheckFailure(f"day {day}: {exc}") from None
 
@@ -554,6 +562,7 @@ def _run_quarter(ctx: Ctx) -> dict:
         expect_true(isinstance(plan, dict),
                     f"day {day}: plan expected 201 with plan object, got {resp.status} "
                     f"{resp.text[:200]}")
+        highest = day
         upgrades = plan.get("upgrades")
         _validate_plan(model, day, slots, plan,
                        {d: (model.reported[d] or {}) for d in model.reported}, upgrades)

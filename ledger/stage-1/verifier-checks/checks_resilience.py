@@ -400,7 +400,7 @@ def ordering_token_role(ctx: Ctx):
             ctx.get("/deployments/NOPE", token=ctx.feed), 403, "forbidden")),
         ("feed on unknown advisory exploited with bad body", lambda: expect_error(
             ctx.post("/advisories/NOPE/exploited", {}, token=ctx.feed, key=None),
-            403, "forbidden")),
+            404, "not_found")),
         ("scanner on unknown deployment change", lambda: expect_error(
             ctx.post("/deployments/NOPE/changes", {}, token=ctx.scanner, key=None),
             403, "forbidden")),
@@ -502,24 +502,21 @@ def ordering_state(ctx: Ctx):
     # stale_time before state checks
     state_cases = [
         ("duplicate release stale", lambda: ctx.release("libz", "1.0.0", 5),
-         409, "already_released"),
+         409, "stale_time"),
         ("duplicate advisory stale", lambda: ctx.advisory(
             "A1", "libz", [{"introduced": None, "fixed": None}], day=5),
-         409, "already_exists"),
+         409, "stale_time"),
         ("unknown_release stale", lambda: ctx.scan("d1", {"libz": "9.9.9"}, day=5),
-         409, "unknown_release"),
+         409, "stale_time"),
         ("already_exploited stale", lambda: ctx.flag("A1", 5),
-         409, "already_exploited"),
+         409, "stale_time"),
         ("already_planned stale", lambda: ctx.plan(0, 1),
-         409, "already_planned"),
+         409, "stale_time"),
         ("token_taken stale", lambda: ctx.rotate({"role": "feed", "token": ctx.ops}, 5),
-         409, "token_taken"),
+         409, "stale_time"),
         ("unknown team stale", lambda: ctx.rotate({"team_id": "NOPE", "token": "zz"}, 5),
-         409, "token_taken"),
+         409, "stale_time"),
     ]
-    # The unknown-team stale case must be stale_time, not 404; fix expected below.
-    state_cases[-1] = ("unknown team stale", lambda: ctx.rotate(
-        {"team_id": "NOPE", "token": "zz"}, 5), 409, "stale_time")
     for label, fn, status, code in state_cases:
         expect_error(fn(), status, code, f"stale before state: {label}")
     expect_equal(ctx.summary()["day"], 10, "stale failures did not change day")
