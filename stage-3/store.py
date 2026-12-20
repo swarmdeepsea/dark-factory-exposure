@@ -1,0 +1,320 @@
+"""Durable state storage for stage 2: atomic snapshots plus a group-committed WAL.
+
+Stage-2 export documents use `exposure-stage-2-export` version 1; import also
+accepts the frozen stage-1 `exposure-stage-1-export` version 1 format, mapping
+every package to `plain`.  All validation happens on a temporary state before
+the live state is replaced.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import gzip
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import threading
+import traceback
+
+from state import ReplayError, State, replay_events, upgrade_legacy_events
+from validation import ApiError, is_int, validation_error
+
+FORMAT_STAGE1 = "exposure-stage-1-export"
+FORMAT_STAGE2 = "exposure-stage-2-export"
+STAGE1_VERSION = 1
+STAGE2_VERSION = 2
+ENCODING = "gzip+base64"
+
+
+def canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _envelope_hash(fmt: str, payload: dict) -> str:
+    canonical = canonical_json({"format": fmt, "version": STAGE1_VERSION, "payload": payload})
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _compact_events(events: list[dict]) -> list[dict]:
+    """Drop idempotency responses that are exactly the event's plan object; import
+    expands them back.  Large shared-slot plans otherwise appear twice in an export."""
+    out = []
+    for ev in events:
+        if ev.get("t") == "plan" and isinstance(ev.get("idem"), dict) and \
+                ev["idem"].get("response") == {"plan": ev.get("plan")}:
+            idem = {k: v for k, v in ev["idem"].items() if k != "response"}
+            out.append({"t": "plan", "plan": ev["plan"], "idem": idem,
+                        "_response_is_plan": True})
+        else:
+            out.append(ev)
+    return out
+
+
+def _expand_events(events: list[dict]) -> list[dict]:
+    out = []
+    for ev in events:
+        if isinstance(ev, dict) and "_response_is_plan" in ev:
+            if ev.get("_response_is_plan") is not True or ev.get("t") != "plan" or \
+                    set(ev.keys()) != {"t", "plan", "idem", "_response_is_plan"}:
+                raise ReplayError("malformed compact plan event")
+            idem = ev["idem"]
+            if not isinstance(idem, dict) or set(idem.keys()) != {
+                    "caller", "key", "path", "body", "status"}:
+                raise ReplayError("malformed compact plan idempotency record")
+            out.append({"t": "plan", "plan": ev["plan"],
+                        "idem": {**idem, "response": {"plan": ev["plan"]}}})
+        else:
+            out.append(ev)
+    return out
+
+
+def build_export_document(state: State) -> dict:
+    """Serialize a complete, immutable stage-2 export document while the caller holds
+    the state lock.  The compressed payload keeps large plans small and fast to send;
+    everything returned is immutable strings, safe to serialize outside the lock."""
+    payload = {"events": _compact_events(state.events), "highest_day": state.highest_day}
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    compressed = gzip.compress(raw, compresslevel=1)
+    digest = hashlib.sha256(compressed).hexdigest()
+    return {"format": FORMAT_STAGE2, "version": STAGE2_VERSION, "encoding": ENCODING,
+            "data": base64.b64encode(compressed).decode("ascii"), "sha256": digest}
+
+
+def parse_export_document(document) -> State:
+    """Validate an export document (stage-2 v2 or exact frozen stage-1 v1) and rebuild
+    its State.  Raises ApiError(422) without touching live state on any failure."""
+    if not isinstance(document, dict):
+        raise validation_error("not an export document")
+    fmt = document.get("format")
+    if fmt == FORMAT_STAGE1:
+        if set(document.keys()) != {"format", "version", "payload", "sha256"}:
+            raise validation_error("malformed export document")
+        if type(document["version"]) is not int or document["version"] != STAGE1_VERSION:
+            raise validation_error("unsupported export document")
+        payload = document["payload"]
+        if not isinstance(payload, dict) or set(payload.keys()) != {"events", "highest_day"}:
+            raise validation_error("malformed export payload")
+        if not is_int(payload["highest_day"]) or payload["highest_day"] < 0:
+            raise validation_error("malformed highest_day")
+        if not isinstance(payload["events"], list):
+            raise validation_error("malformed events")
+        digest = document["sha256"]
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise validation_error("malformed checksum")
+        if not hmac.compare_digest(digest, _envelope_hash(fmt, payload)):
+            raise validation_error("export checksum mismatch")
+        try:
+            events = upgrade_legacy_events(payload["events"])
+            state = replay_events(events)
+        except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
+            raise validation_error(f"invalid export document: {exc}") from None
+    elif fmt == FORMAT_STAGE2:
+        if set(document.keys()) != {"format", "version", "encoding", "data", "sha256"}:
+            raise validation_error("malformed export document")
+        if type(document["version"]) is not int or document["version"] != STAGE2_VERSION:
+            raise validation_error("unsupported export document")
+        if document["encoding"] != ENCODING:
+            raise validation_error("unsupported export encoding")
+        data = document["data"]
+        digest = document["sha256"]
+        if not isinstance(data, str) or not isinstance(digest, str) or len(digest) != 64:
+            raise validation_error("malformed export document")
+        try:
+            compressed = base64.b64decode(data.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError):
+            raise validation_error("malformed export data") from None
+        if not hmac.compare_digest(digest, hashlib.sha256(compressed).hexdigest()):
+            raise validation_error("export checksum mismatch")
+        try:
+            raw = gzip.decompress(compressed)
+            payload = json.loads(raw.decode("utf-8"))
+        except (OSError, EOFError, UnicodeDecodeError, ValueError):
+            raise validation_error("malformed export payload") from None
+        if not isinstance(payload, dict) or set(payload.keys()) != {"events", "highest_day"}:
+            raise validation_error("malformed export payload")
+        if not is_int(payload["highest_day"]) or payload["highest_day"] < 0:
+            raise validation_error("malformed highest_day")
+        if not isinstance(payload["events"], list):
+            raise validation_error("malformed events")
+        try:
+            events = _expand_events(payload["events"])
+            state = replay_events(events)
+        except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
+            raise validation_error(f"invalid export document: {exc}") from None
+    else:
+        raise validation_error("unsupported export document")
+    if state.highest_day != payload["highest_day"]:
+        raise validation_error("export highest_day does not match its events")
+    return state
+
+
+def _fsync_directory(path: pathlib.Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+class Store:
+    """Holds the current State, its lock, and durable persistence."""
+
+    def __init__(self, data_dir: str):
+        self.data_dir = pathlib.Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshot_path = self.data_dir / "snapshot.json"
+        self.wal_path = self.data_dir / "wal.jsonl"
+        self.lock = threading.RLock()
+        self._cond = threading.Condition()
+        self._pending: list[tuple[int, dict]] = []
+        self._writing = False
+        self._stopping = False
+        self._error: Exception | None = None
+        self.gen = 0
+        self.latest_seq = 0
+        self.durable_seq = 0
+        self.state = State()
+        self._wal = None
+        self._load()
+        self._thread = threading.Thread(target=self._writer_loop, name="wal-writer",
+                                        daemon=True)
+        self._thread.start()
+
+    # ---- startup -------------------------------------------------------------------
+
+    def _load(self) -> None:
+        state = State()
+        gen = 0
+        seq = 0
+        if self.snapshot_path.is_file():
+            raw = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or set(raw.keys()) != {"generation", "seq", "document"}:
+                raise RuntimeError("snapshot is malformed")
+            gen = raw["generation"]
+            seq = raw["seq"]
+            if not is_int(gen) or gen < 0 or not is_int(seq) or seq < 0:
+                raise RuntimeError("snapshot header is malformed")
+            try:
+                state = parse_export_document(raw["document"])
+            except ApiError as exc:
+                raise RuntimeError(f"snapshot document is invalid: {exc.message}") from None
+        if self.wal_path.is_file():
+            data = self.wal_path.read_bytes()
+            for raw_line in data.split(b"\n")[:-1]:
+                try:
+                    record = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    break
+                if not isinstance(record, dict) or set(record.keys()) != {"g", "seq", "ev"}:
+                    break
+                if record["g"] != gen or record["seq"] <= seq:
+                    continue
+                try:
+                    state._apply(record["ev"])  # pylint: disable=protected-access
+                except ReplayError as exc:
+                    print(f"profile: ignoring invalid WAL record: {exc}", flush=True)
+                    break
+                seq = record["seq"]
+        self.gen = gen + 1
+        self.latest_seq = seq
+        self.durable_seq = seq
+        self.state = state
+        self._write_snapshot_file(self.gen, self.latest_seq, state)
+        self._wal = open(self.wal_path, "w", encoding="utf-8")
+        self._wal.flush()
+        os.fsync(self._wal.fileno())
+
+    def _write_snapshot_file(self, generation: int, seq: int, state: State) -> None:
+        wrapper = {"generation": generation, "seq": seq,
+                   "document": build_export_document(state)}
+        data = json.dumps(wrapper, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        tmp = self.data_dir / f"snapshot.tmp.{os.getpid()}"
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, self.snapshot_path)
+        _fsync_directory(self.data_dir)
+
+    # ---- live operation ------------------------------------------------------------
+
+    def record(self, event: dict) -> int:
+        with self._cond:
+            self.latest_seq += 1
+            seq = self.latest_seq
+            self._pending.append((seq, event))
+            self._cond.notify_all()
+        return seq
+
+    def wait_durable(self, seq: int) -> None:
+        with self._cond:
+            while self.durable_seq < seq:
+                if self._error is not None:
+                    raise RuntimeError("durable write failed") from self._error
+                self._cond.wait()
+
+    def install_snapshot(self, new_state: State) -> None:
+        document = build_export_document(new_state)
+        with self._cond:
+            while self._writing:
+                self._cond.wait()
+            self._pending.clear()
+            new_gen = self.gen + 1
+            new_seq = self.latest_seq
+            wrapper = {"generation": new_gen, "seq": new_seq, "document": document}
+            data = json.dumps(wrapper, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            tmp = self.data_dir / f"snapshot.tmp.{os.getpid()}"
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.snapshot_path)
+            _fsync_directory(self.data_dir)
+            old_wal = self._wal
+            self._wal = open(self.wal_path, "w", encoding="utf-8")
+            self._wal.flush()
+            os.fsync(self._wal.fileno())
+            if old_wal is not None:
+                old_wal.close()
+            self.gen = new_gen
+            self.state = new_state
+            self.durable_seq = self.latest_seq
+            self._cond.notify_all()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending and not self._stopping:
+                    self._cond.wait()
+                if self._stopping and not self._pending:
+                    return
+                batch = self._pending
+                self._pending = []
+                generation = self.gen
+                self._writing = True
+            ok = False
+            last = batch[-1][0] if batch else 0
+            try:
+                payload = "".join(
+                    json.dumps({"g": generation, "seq": seq, "ev": event},
+                               separators=(",", ":"), ensure_ascii=True) + "\n"
+                    for seq, event in batch)
+                self._wal.write(payload)
+                self._wal.flush()
+                os.fsync(self._wal.fileno())
+                ok = True
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                traceback.print_exc()
+                with self._cond:
+                    self._error = exc
+            finally:
+                with self._cond:
+                    self._writing = False
+                    if ok and last > self.durable_seq:
+                        self.durable_seq = last
+                    self._cond.notify_all()
