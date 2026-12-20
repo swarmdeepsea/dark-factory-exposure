@@ -500,6 +500,47 @@ byte-identical to the measured snapshot; only Dockerfile comment/RUN.md differ):
   pass on it: verifier-s3-04 103/103 PASS; dashboard PASS; supplied harness isolated
   exposure-s3-03 claimed stage 3).
 
+### F3-01 recheck on fix round 2 `cb9a2425333add87fbe558f9aced55b7158fc658`
+
+- **Diff review:** only `stage-3/state.py` (+ `ledger/stage-3/decisions.md`) changed; frozen
+  stage-1/2 diffs empty. Round 2 replaces all-descriptor precompute with lazy upper-bound
+  action evaluation: per `(deployment, package)` descriptor gets cheap bound `max(Wq over
+  repair closure)` (closure = running-requirement reverse edges + failing-newer-requirement
+  forward edges, a sound superset of packages any rule-3 bundle starting at that package can
+  move); exact bundle/gain/score is evaluated from a heap in descending bound order, ties
+  evaluated to preserve the old sort key/order, stopping when remaining bounds cannot enter
+  or improve. Verified the bound: `est_cost == len(bundle)` (one slot group per moved
+  package; plain one each), `gain <= sum Wq`, so `score <= max Wq`; closure traversal covers
+  both forward and reverse repair moves; caches keyed on view revision/profile/day-threshold,
+  running signature, per-package release/yank revision, slot budget; rule-4 completion path
+  kept complete. At full budget when groups exist, remaining descriptors are pruned to
+  packages already in plan groups (zero-extra-slot joins only), sound since new groups
+  cannot fit.
+- **Independent results on committed `cb9a242`:**
+  - `probe_stage3.py`: 0 fails (requires/via/rule3/rule4/as_of/stage-2 import/floor/history/
+    replay/reset all pass).
+  - Six identical `world_3.make_quarter` seed/profile quarters (measured via HTTP +
+    `world_3.World` rules/via checks): losses **113,517,862 / 144,755,853 / 122,164,090 /
+    105,578,272 / 145,442,121 / 110,108,925** — identical to `9f84b16`/`9ee8b81` on all six
+    (total 741,567,123 vs starting policy 1,669,600,412, -55.58%); slowest requests
+    0.036–0.33 s in my host runs under overlapping load.
+  - Verifier timing on clean runs: `verifier-s3-timing-07.log` PASS max 0.783 s (slow=0);
+    `timing-09.log` PASS max 0.702 s (slow=0); `timing-10.log` PASS **max 0.443 s**
+    (top4: day 0 0.443, day175 0.407, day5 0.406, day167 0.405; slow=0; host load avg
+    5.3–7.6 with unrelated applications using >150% CPU). `timing-08` failure was caused by
+    concurrent heavy load and an early-abort check bug (summary day40 / aborted 41 plan
+    days), not reproducible on clean runs. Builder host benchmark reports plan day0
+    0.015–0.017 s, worst 0.016 s slots=1; 0.027 s repair-heavy; six-quarter slowest
+    0.036–0.046 s.
+  - Verifier verdict on `cb9a242`: **PASS** (`ledger/stage-3/verdict.md`, commit `6780a97`),
+    103/103 API checks, dashboard desktop+narrow PASS, supplied isolated `exposure-s3-04`
+    claimed stage 3.
+- **F3-01 status: FIXED.** Clean full-volume worst-case latency is 0.443 s (0.70–0.78 s
+  under elevated host load), comfortably under the 1 s limit with slow=0; policy and six
+  quarter losses are unchanged exactly.
+- **Critic verdict on `cb9a2425333add87fbe558f9aced55b7158fc658`: CLEAR** — no open
+  BLOCKER/MAJOR/MINOR findings on stage-3.
+
 ### Dashboard regression review on committed `9f84b16`
 
 Re-ran `seats/critic/review_dashboard_s2.py` on the committed stage-3 snapshot at desktop
