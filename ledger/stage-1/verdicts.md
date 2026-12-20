@@ -14,8 +14,7 @@
 
 ### Build and start
 
-- `docker build --no-cache -t exposure-s1-81466f5` equivalent:
-  `docker build --no-cache -t exposure-s1-verify:81466f5 .` from worktree `stage-1/`
+- `docker build --no-cache -t exposure-s1-verify:81466f5 .` from worktree `stage-1/`
   -> success.
 - `docker run -d --name exposure-s1-verify -e PORT=8080 -p 18080:8080 exposure-s1-verify:81466f5`;
   first `200 /health` in **0.404 s** (limit 60 s).
