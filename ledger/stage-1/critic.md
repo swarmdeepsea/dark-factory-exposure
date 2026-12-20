@@ -558,3 +558,23 @@ lead ruling 8)
   upgrade (rule 4 holds); empty reset lists -> 204 and zero summary; token string from
   before a reset reusable after reset (ruling 2); tampered export -> 422 checksum
   mismatch; valid export -> import 204.
+
+## Recheck of revision 81466f59ccf940cd6cf2467498b1b66a9f175a14 (fix round 1)
+
+Diff `b538548..81466f5 -- stage-1`: `app.py` removes trailing-slash normalization
+(F-02 fix); `store.py` uses `copy.deepcopy(state.events)` in `build_export_document`
+(F-01 fix). Planner/state/service/validation untouched, so the 10-seed metric losses
+above (total 337,098,498 vs §14 691,762,609, -51.27%) are unchanged.
+
+- **F-01 FIXED (verified):** repeated the concurrent-writer + exporter probe on snapshot
+  `seats/critic/snapshots/s1-81466f5/stage-1` three times: 129, 124, 124 exports, **0
+  digest mismatches** (previously 8/128 and 9/125). Deep copy is taken under
+  `store.lock`, so serialization outside the lock sees an immutable snapshot.
+- **F-02 FIXED (verified):** `GET /summary/` -> 404 `not_found` now; `/no-such/` -> 404;
+  all normal routes still work (probe_edges_s1.py full cycle: reset/release/advisory/
+  scan/plan/tokens/export/import).
+- Re-ran `probe_edges_s1.py` on 81466f5: `/health` bogus auth 200; severity-0 closable
+  exposure still upgraded under slots=1; empty reset 204/zero summary; token reuse after
+  reset 200; tampered export 422; valid export/import 204.
+- **Critic verdict on 81466f59ccf940cd6cf2467498b1b66a9f175a14: CLEAR** (no open
+  BLOCKER/MAJOR/MINOR findings on stage-1).
