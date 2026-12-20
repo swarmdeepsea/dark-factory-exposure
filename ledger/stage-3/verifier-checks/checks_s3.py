@@ -577,20 +577,22 @@ def _plan_setup(ctx, deployments, releases_spec, scans, advisories=None):
     _reset(ctx, deployments)
     rels = {}
     for eco, pkg, ver, requires in releases_spec:
+        eco_n = eco or "plain"
         expect_status(s3_release(ctx, eco, pkg, ver, day=0, requires=requires), 201,
                       f"release {eco} {pkg} {ver}")
-        rels.setdefault((eco, pkg), []).append({"version": ver,
-                                                "requires": requires})
+        rels.setdefault((eco_n, pkg), []).append({"version": ver,
+                                                  "requires": requires})
     advs = {}
     for aid, eco, pkg, ranges, sev in (advisories or []):
+        eco_n = eco or "plain"
         expect_status(s2_advisory(ctx, aid, eco, pkg, ranges, severity=sev, day=0),
                       201, f"advisory {aid}")
-        advs[aid] = {"ecosystem": eco, "package": pkg, "ranges": ranges,
+        advs[aid] = {"ecosystem": eco_n, "package": pkg, "ranges": ranges,
                      "severity": sev}
     running, windows = {}, {}
     for dep, entries in scans.items():
         expect_status(s2_scan(ctx, dep, entries, day=0), 200, f"scan {dep}")
-        running[dep] = {(e, p): v for e, p, v in entries}
+        running[dep] = {((e or "plain"), p): v for e, p, v in entries}
         windows[dep] = _all()
     return rels, advs, running, windows
 
@@ -1220,26 +1222,32 @@ def s3_roundtrip(ctx: Ctx):
     expect_status(s2_advisory(ctx, "W", "wren", "libz",
                               [{"introduced": "1.0.0", "fixed": "1.4.0"}],
                               severity=90, day=0), 201)
+    def capture():
+        return {"summary": ctx.summary(), "exposures": ctx.exposures(limit=500),
+                "deps": {d: ctx.deployment(d) for d in ("d1", "d2")}}
+
+    snaps = {}
     expect_status(s2_scan(ctx, "d1", [("plain", "libz", "1.0.0"),
                                       ("plain", "app", "1.0.0")], day=1), 200)
+    snaps[1] = capture()
     expect_status(s2_scan(ctx, "d2", [("wren", "libz", "1.0.0"),
                                       ("wren", "api", "1.0.0")], day=2), 200)
-    snap1 = {"summary": ctx.summary(),
-             "exposures": ctx.exposures(limit=500),
-             "deps": {d: ctx.deployment(d) for d in ("d1", "d2")}}
+    snaps[2] = capture()
     expect_status(ctx.change("d1", 3, criticality=5), 200)
+    snaps[3] = capture()
     expect_status(ctx.flag("W", 4), 200)
     k = "s3-key-rel"
     rbody = {"package": "libq", "version": "1.0.0", "day": 4}
     first = ctx.api.post("/releases", rbody, token=ctx.feed, key=k)
     expect_status(first, 201)
+    snaps[4] = capture()
     kref = "s3-key-ref"
     dbody = {"package": "libz", "version": "1.0.0", "day": 5}
     firstref = ctx.api.post("/releases", dbody, token=ctx.feed, key=kref)
     expect_error(firstref, 409, "already_released")
     expect_status(ctx.plan(5, 3), 201)
-    snap5 = {"summary": ctx.summary(), "exposures": ctx.exposures(limit=500),
-             "deps": {d: ctx.deployment(d) for d in ("d1", "d2")}}
+    snaps[5] = capture()
+    snap5 = snaps[5]
     expect_status(s2_yank(ctx, None, "libz", "1.1.0", day=5), 200)
     doc = ctx.get("/_test/export", token=None).json()
     # target alt state then import
@@ -1257,9 +1265,8 @@ def s3_roundtrip(ctx: Ctx):
     expect_equal(ctx.exposures(limit=500), snap5["exposures"], "current exposures")
     for dep, want in snap5["deps"].items():
         expect_fields(ctx.deployment(dep), want, f"deployment {dep} restored")
-    # history restored: as_of 1 and 5
-    for day, snap in ((1, snap1), (5, snap5)):
-        expect_fields(ctx.summary(), snap["summary"])
+    # history restored: as_of every snapshot day
+    for day, snap in sorted(snaps.items()):
         r = ctx.get("/exposures", token=ctx.ops, params={"as_of": day, "limit": 500})
         expect_status(r, 200)
         expect_equal(r.json(), snap["exposures"],
@@ -1352,6 +1359,6 @@ def dashboard_http(ctx: Ctx):
     r = ctx.get("/dashboard", token=None)
     expect_status(r, 200, "GET /dashboard")
     expect_true("text/html" in r.headers.get("content-type", "").lower()
-                or "<html" in r.text.lower())
+                or "<html" in r.text.lower(), "dashboard served as HTML")
     res = ctx.get("/dashboard/", token=None)
     expect_error(res, 404, "not_found")

@@ -9,8 +9,8 @@ import itertools
 import random
 
 import versions_s2 as V
-from common import CheckFailure, Ctx, expect_equal, expect_fields, expect_status, \
-    expect_true, make_reset
+from common import CheckFailure, Ctx, expect_equal, expect_error, expect_fields, \
+    expect_status, expect_true, make_reset
 from checks_s3 import (candidate_upgrades_for, compute_via, find_release, req,
                        rule3_errors, slot_cost)
 from registry import check
@@ -592,9 +592,11 @@ def _run(ctx: Ctx) -> dict:
         for d in windows:
             windows[d] = list(model.settings[d]["windows"])
         for rel in ev["releases"]:
+            reqs = reqs_for(rel["ecosystem"], rel["package"], rel["version"])
             r = ctx.post("/releases", {"ecosystem": rel["ecosystem"],
                                        "package": rel["package"],
-                                       "version": rel["version"], "day": day},
+                                       "version": rel["version"], "day": day,
+                                       "requires": reqs},
                          token=ctx.feed)
             expect_status(r, 201, f"day {day} release {rel}")
             expect_fields(r.json(), {"release": {
