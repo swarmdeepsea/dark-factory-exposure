@@ -1,0 +1,344 @@
+{
+  "reset": {
+    "teams": [
+      {
+        "team_id": "t1",
+        "token": "s2-t1-token"
+      },
+      {
+        "team_id": "t2",
+        "token": "s2-t2-token"
+      }
+    ],
+    "deployments": [
+      {
+        "deployment_id": "d1",
+        "team_id": "t1",
+        "criticality": 3,
+        "windows": [
+          0,
+          5
+        ]
+      },
+      {
+        "deployment_id": "d2",
+        "team_id": "t2",
+        "criticality": 5,
+        "windows": [
+          0,
+          3
+        ]
+      },
+      {
+        "deployment_id": "d3",
+        "team_id": "t1",
+        "criticality": 1,
+        "windows": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      }
+    ],
+    "feed_token": "s2-feed",
+    "scanner_token": "s2-scanner",
+    "ops_token": "s2-ops"
+  },
+  "active_tokens": {
+    "feed": "s2-feed-2",
+    "scanner": "s2-scanner",
+    "ops": "s2-ops",
+    "t1": "s2-t1-2",
+    "t2": "s2-t2-token"
+  },
+  "old_tokens": {
+    "feed": "s2-feed",
+    "t1": "s2-t1-token"
+  },
+  "highest_day": 5,
+  "summary": {
+    "day": 5,
+    "open_exposures": 5,
+    "overdue": 0,
+    "exploited_open": 1,
+    "risk": 5850
+  },
+  "exposures": {
+    "exposures": [
+      {
+        "deployment_id": "d1",
+        "advisory_id": "A1",
+        "ecosystem": "plain",
+        "package": "libz",
+        "version": "1.0.0",
+        "opened_day": 1,
+        "fix_by": 31,
+        "exploited": false,
+        "overdue": false
+      },
+      {
+        "deployment_id": "d1",
+        "advisory_id": "A2",
+        "ecosystem": "wren",
+        "package": "libz",
+        "version": "1.0.0",
+        "opened_day": 1,
+        "fix_by": 8,
+        "exploited": true,
+        "overdue": false
+      },
+      {
+        "deployment_id": "d2",
+        "advisory_id": "A1",
+        "ecosystem": "plain",
+        "package": "libz",
+        "version": "1.0.0",
+        "opened_day": 2,
+        "fix_by": 32,
+        "exploited": false,
+        "overdue": false
+      },
+      {
+        "deployment_id": "d2",
+        "advisory_id": "A3",
+        "ecosystem": "heron",
+        "package": "libz",
+        "version": "1.0",
+        "opened_day": 2,
+        "fix_by": 92,
+        "exploited": false,
+        "overdue": false
+      },
+      {
+        "deployment_id": "d2",
+        "advisory_id": "A4",
+        "ecosystem": "crane",
+        "package": "libz",
+        "version": "1.2",
+        "opened_day": 2,
+        "fix_by": 92,
+        "exploited": false,
+        "overdue": false
+      }
+    ],
+    "has_more": false
+  },
+  "deployments": {
+    "d1": {
+      "deployment_id": "d1",
+      "team_id": "t1",
+      "criticality": 5,
+      "windows": [
+        0,
+        5
+      ],
+      "packages": [
+        {
+          "ecosystem": "plain",
+          "package": "libz",
+          "version": "1.0.0"
+        },
+        {
+          "ecosystem": "wren",
+          "package": "libz",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 1
+    },
+    "d2": {
+      "deployment_id": "d2",
+      "team_id": "t2",
+      "criticality": 5,
+      "windows": [
+        0,
+        3
+      ],
+      "packages": [
+        {
+          "ecosystem": "crane",
+          "package": "libz",
+          "version": "1.2"
+        },
+        {
+          "ecosystem": "heron",
+          "package": "libz",
+          "version": "1.0"
+        },
+        {
+          "ecosystem": "plain",
+          "package": "libz",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 2
+    },
+    "d3": {
+      "deployment_id": "d3",
+      "team_id": "t1",
+      "criticality": 1,
+      "windows": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "packages": [
+        {
+          "ecosystem": "plain",
+          "package": "libq",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 3
+    }
+  },
+  "advisories": {
+    "A1": {
+      "advisory_id": "A1",
+      "ecosystem": "plain",
+      "package": "libz",
+      "ranges": [
+        {
+          "introduced": "1.0.0",
+          "fixed": "1.2.0"
+        }
+      ],
+      "severity": 80,
+      "likelihood": 100,
+      "published_day": 0,
+      "exploited_day": null
+    },
+    "A2": {
+      "advisory_id": "A2",
+      "ecosystem": "wren",
+      "package": "libz",
+      "ranges": [
+        {
+          "introduced": "1.0.0",
+          "fixed": "1.2.0"
+        }
+      ],
+      "severity": 90,
+      "likelihood": 100,
+      "published_day": 0,
+      "exploited_day": 4
+    },
+    "A3": {
+      "advisory_id": "A3",
+      "ecosystem": "heron",
+      "package": "libz",
+      "ranges": [
+        {
+          "introduced": "1.0",
+          "fixed": "2.0"
+        }
+      ],
+      "severity": 50,
+      "likelihood": 100,
+      "published_day": 0,
+      "exploited_day": null
+    },
+    "A4": {
+      "advisory_id": "A4",
+      "ecosystem": "crane",
+      "package": "libz",
+      "ranges": [
+        {
+          "introduced": "1.2",
+          "fixed": "1.3"
+        }
+      ],
+      "severity": 60,
+      "likelihood": 100,
+      "published_day": 0,
+      "exploited_day": null
+    }
+  },
+  "yanked": {
+    "ecosystem": "crane",
+    "package": "libz",
+    "version": "1.3"
+  },
+  "freeze": {
+    "deployment_id": "d2",
+    "from": 7,
+    "until": 8,
+    "day": 4
+  },
+  "replays": [
+    {
+      "path": "/releases",
+      "caller_token": "s2-feed-2",
+      "key": "s2-key-rel",
+      "body": {
+        "package": "libq",
+        "version": "2.0.0",
+        "day": 4
+      },
+      "status": 201,
+      "json": {
+        "release": {
+          "ecosystem": "plain",
+          "package": "libq",
+          "version": "2.0.0",
+          "day": 4
+        }
+      }
+    },
+    {
+      "path": "/releases",
+      "caller_token": "s2-feed-2",
+      "key": "s2-key-dup",
+      "body": {
+        "package": "libz",
+        "version": "1.0.0",
+        "day": 5
+      },
+      "status": 409,
+      "json": {
+        "error": {
+          "code": "already_released",
+          "message": "release already exists"
+        }
+      }
+    },
+    {
+      "path": "/plans",
+      "caller_token": "s2-ops",
+      "key": "s2-key-plan",
+      "body": {
+        "day": 5,
+        "slots": 2
+      },
+      "status": 201,
+      "json": {
+        "plan": {
+          "day": 5,
+          "slots": 2,
+          "upgrades": [
+            {
+              "deployment_id": "d1",
+              "ecosystem": "wren",
+              "package": "libz",
+              "version": "1.2.0"
+            },
+            {
+              "deployment_id": "d1",
+              "ecosystem": "plain",
+              "package": "libz",
+              "version": "1.2.0"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
