@@ -25,7 +25,7 @@ FEED, SCANNER, OPS = "dash-feed", "dash-scanner", "dash-ops"
 T1, T2 = "dash-t1", "dash-t2"
 
 
-def api_post(api: Api, path, body, token, key=None):
+def api_post(api: Api, path, body, token, key="__auto__"):
     r = api.post(path, body, token=token, key=key, limit=10.0, timeout=15.0)
     if r.status not in (200, 201, 204):
         raise CheckFailure(f"setup POST {path} -> {r.status} {r.text[:200]}")

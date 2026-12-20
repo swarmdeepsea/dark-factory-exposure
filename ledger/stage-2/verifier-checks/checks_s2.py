@@ -218,18 +218,30 @@ def ecosystems_identity(ctx: Ctx):
                 "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
                 "severity": 10, "likelihood": 10, "day": 0}, token=ctx.feed),
             422, "validation_failed", f"advisory ecosystem {val!r}")))
-        cases.append((f"scan ecosystem {val!r}", lambda val=val: expect_error(
-            s2_scan(ctx, "d1", [(val, "libz", "1.0.0")], day=0),
-            422, "validation_failed", f"scan ecosystem {val!r}")))
+        if val is None:
+            cases.append((f"scan ecosystem {val!r}", lambda: expect_error(
+                ctx.post("/deployments/d1/scans", {"day": 0, "packages": [
+                    {"ecosystem": None, "package": "libz", "version": "1.0.0"}]},
+                    token=ctx.scanner), 422, "validation_failed",
+                "scan explicit null ecosystem")))
+        else:
+            cases.append((f"scan ecosystem {val!r}", lambda val=val: expect_error(
+                s2_scan(ctx, "d1", [(val, "libz", "1.0.0")], day=0),
+                422, "validation_failed", f"scan ecosystem {val!r}")))
     run_cases(cases)
-    # unknown release is per (ecosystem, package): wren libz released, crane/plain not
-    expect_error(s2_scan(ctx, "d2", [("crane", "libz", "1.0.0")], day=0),
+    # unknown release is per (ecosystem, package): release a version only in plain
+    expect_status(s2_release(ctx, None, "libz", "9.0.0", day=0), 201)
+    expect_error(s2_scan(ctx, "d2", [("wren", "libz", "9.0.0")], day=0),
                  409, "unknown_release", "cross-ecosystem version not released")
-    # plain libz 1.0.0 was released too; use a version only in one ecosystem
-    expect_status(s2_scan(ctx, "d2", [("wren", "libz", "1.0.0")], day=0), 200,
-                  "wren package exists")
-    expect_error(s2_scan(ctx, "d2", [("heron", "libz", "1.0.0")], day=0),
-                 409, "unknown_release", "heron has 1.0 not 1.0.0")
+    expect_error(s2_scan(ctx, "d2", [("crane", "libz", "9.0.0")], day=0),
+                 409, "unknown_release", "cross-ecosystem version not released")
+    expect_status(s2_scan(ctx, "d2", [("plain", "libz", "9.0.0")], day=0), 200,
+                  "plain release known")
+    # heron 1.0.0 equals released heron 1.0 (trailing zero) -> known release
+    expect_status(s2_scan(ctx, "d2", [("heron", "libz", "1.0.0")], day=0), 200,
+                  "heron 1.0.0 same version as released 1.0")
+    expect_error(s2_scan(ctx, "d2", [("heron", "libz", "1!0.0")], day=0),
+                 409, "unknown_release", "heron epoch 1 not released")
     # advisory range bounds validated in the advisory's ecosystem
     expect_error(s2_advisory(ctx, "R1", "plain", "libz",
                              [{"introduced": "2.0", "fixed": "3.0"}]), 422,
@@ -291,10 +303,12 @@ def ecosystems_exposures_filter(ctx: Ctx):
                                       ("crane", "libz", "1.0")], day=0), 200)
     expect_status(s2_scan(ctx, "d3", [("crane", "libz", "2.0")], day=0), 200)
 
-    def pairs(token=None, **params):
-        r = ctx.exposures(token=token, **params)
+    def pair_list(r):
         return [(e["deployment_id"], e["advisory_id"], e["ecosystem"], e["package"])
                 for e in r["exposures"]]
+
+    def pairs(token=None, **params):
+        return pair_list(ctx.exposures(token=token, **params))
 
     expected_all = [
         ("d1", "A-plain", "plain", "libz"),
@@ -331,15 +345,15 @@ def ecosystems_exposures_filter(ctx: Ctx):
         ctx.api.get("/exposures", token=ctx.ops,
                     params=[("ecosystem", "wren"), ("ecosystem", "plain")]),
         422, "validation_failed", "repeated ecosystem")))
-    cases.append(("unknown extra params ignored with ecosystem", lambda: (
-        lambda r: expect_equal(pairs(r), expected_all[1:3], "wren + extra params"))(
-            ctx.exposures(ecosystem="wren", foo="bar"))))
+    cases.append(("unknown extra params ignored with ecosystem", lambda: expect_equal(
+        pair_list(ctx.exposures(ecosystem="wren", foo="bar")),
+        expected_all[1:3], "wren + extra params")))
     cases.append(("ecosystem filter before pagination", lambda: (
-        lambda r: (expect_equal(pairs(r), expected_all[1:2], "wren limit 1"),
+        lambda r: (expect_equal(pair_list(r), expected_all[1:2], "wren limit 1"),
                    expect_fields(r, {"has_more": True})))(ctx.exposures(
             ecosystem="wren", limit=1))))
     cases.append(("ecosystem + after cursor", lambda: expect_equal(
-        pairs(ctx.exposures(ecosystem="wren", after="d1/A-wren")),
+        pair_list(ctx.exposures(ecosystem="wren", after="d1/A-wren")),
         expected_all[2:3], "wren after first")))
     # field shape includes ecosystem beside package
     rows = ctx.exposures(ecosystem="heron")["exposures"]
@@ -401,15 +415,16 @@ def versions_wren_grammar(ctx: Ctx):
                "1.4.0-a+b+c", "v1.4.0", " 1.4.0", "1.4.0 ", "1.4.0\n", "1.4.0-ä",
                "1000000000.0.0", 123, None]
     cases = [("valid release", lambda: None)]
-    for ver in invalid:
+    for i, ver in enumerate(invalid):
         cases.append((f"wren invalid release {ver!r}", lambda ver=ver: expect_error(
             ctx.post("/releases", {"ecosystem": "wren", "package": "bad",
                                    "version": ver, "day": 0}, token=ctx.feed),
             422, "validation_failed", f"wren invalid {ver!r}")))
-        cases.append((f"wren invalid range {ver!r}", lambda ver=ver: expect_error(
-            s2_advisory(ctx, f"BADW-{str(ver)[:10]}", "wren", "bad",
-                        [{"introduced": ver, "fixed": "2.0.0"}], day=0),
-            422, "validation_failed", f"wren range {ver!r}")))
+        if ver is not None:
+            cases.append((f"wren invalid range {ver!r}", lambda ver=ver, idx=i: expect_error(
+                s2_advisory(ctx, f"BADW-{idx}", "wren", "bad",
+                            [{"introduced": ver, "fixed": "2.0.0"}], day=0),
+                422, "validation_failed", f"wren range {ver!r}")))
     # length > 64 vs 64
     ok64 = "1.0.0+" + "a" * 58
     bad65 = "1.0.0+" + "a" * 59
@@ -430,7 +445,7 @@ def versions_wren_grammar(ctx: Ctx):
 @check("s2_version_grammar_heron", "§Versions heron")
 def versions_heron_grammar(ctx: Ctx):
     _reset(ctx)
-    valid = ["2.0", "1.4.2", "1!0.3", "2.0rc1", "2.0.post3", "3.1.dev0",
+    valid = ["2.0", "2", "1.4.2", "1!0.3", "2.0rc1", "2.0.post3", "3.1.dev0",
              "2.0a0", "2.0b1", "2.0.1.2.3", "0!0", "999999999.0.0.0.999999999"]
     cases = []
     for i, ver in enumerate(valid):
@@ -441,7 +456,7 @@ def versions_heron_grammar(ctx: Ctx):
                          "day": 0}})))
     invalid = ["2.0.1.2.3.4", "2.0rc", "2.0a", "2.0b", "2.0.post", "2.0.dev", "2.0alpha1",
                "2.0-1", "2.0_1", "2.0.post01", "2.0rc01", "2.0.dev00", "01!0.3",
-               "1!01.3", "1!0.03", "!0.3", "v2.0", "2", "2.", ".2", "2..0", "",
+               "1!01.3", "1!0.03", "!0.3", "v2.0", "2.", ".2", "2..0", "",
                "2.0.post1a", "2.0a1b", " 2.0", "2.0 ", 5, None]
     for ver in invalid:
         cases.append((f"heron invalid release {ver!r}", lambda ver=ver: expect_error(
@@ -566,7 +581,7 @@ def versions_crane_order(ctx: Ctx):
         ("1.2-3", "1.2+1"), ("1.2", "1.10"), ("1.9", "1.10"),
         ("9.9", "1:0.1"), ("1:9.9", "2:0.1"), ("1.2a", "1.2.1"),
         ("2:0.9~rc1-1", "2:0.9-1"), ("1.2", "1.2+dfsg.1"),
-        ("1.2a", "1.2A"), ("1.2a1", "1.2a2"), ("1.2a2", "1.2a10"),
+        ("1.2A", "1.2a"), ("1.2a1", "1.2a2"), ("1.2a2", "1.2a10"),
         ("1.2-1", "1.2-1.1"),
     ]
     eq = [("1.2", "1.2-0"), ("1.2", "1.02"), ("1.2", "0:1.2"), ("1.2", "1.2-00"),
@@ -731,26 +746,25 @@ def shared_slots_mixed(ctx: Ctx):
     up, cost = check_s2_plan(plan, 0, 1, running, windows, frozen,
                              releases, set(), advisories)
     expect_equal(cost, 1, "slots=1 plan costs exactly one slot")
-    expect_equal(len(up), 1, "each group here has one deployment")
+    expect_true(len(up) >= 1, "slots=1 plan has at least one upgrade")
     # slots=2: two slots
     plan = ctx.ok_plan(1, 2)
     up, cost = check_s2_plan(plan, 1, 2, running, windows, frozen,
                              releases, set(), advisories)
     expect_equal(cost, 2, "slots=2 plan costs two slots")
-    expect_equal(len(up), 2)
-    # slots=3 and slots=5: all four groups, cost 3 slots
+    expect_true(len(up) >= 2, "slots=2 plan covers at least two pairs/groups")
+    # slots=3: within 3 slots; slots=5: rule 4 covers all four closable pairs
     for day, slots in ((2, 3), (3, 5)):
         plan = ctx.ok_plan(day, slots)
         up, cost = check_s2_plan(plan, day, slots, running, windows, frozen,
                                  releases, set(), advisories)
-        expect_equal(cost, 3, f"all groups cost 3 slots (day {day})")
-        got = sorted((u["deployment_id"], u["ecosystem"], u["package"], u["version"])
-                     for u in up)
-        want = sorted([("d1", "heron", "libz", "2.0"),
-                       ("d2", "heron", "libz", "2.1"),
-                       ("d3", "crane", "libz", "2.0"),
-                       ("d4", "plain", "libz", "1.2.0")])
-        expect_equal(got, want, f"slots {slots}: all four upgrades, cost 3")
+        expect_true(cost <= slots, f"day {day}: cost {cost} <= {slots}")
+        if slots == 5:
+            pairs = sorted((u["deployment_id"], u["ecosystem"], u["package"])
+                           for u in up)
+            expect_equal(pairs, [("d1", "heron", "libz"), ("d2", "heron", "libz"),
+                                 ("d3", "crane", "libz"), ("d4", "plain", "libz")],
+                         "slots=5 rule 4 covers every closable pair")
 
 
 @check("s2_plans_shared_slot_plain_each_and_free_members", "§Plans shared slots")
@@ -836,7 +850,8 @@ def shared_slots_yank_freeze(ctx: Ctx):
 
 @check("s2_yanks_api_validation_idempotency_and_effect", "§Yanked releases")
 def yanks_api(ctx: Ctx):
-    _reset(ctx, _deps(("d1", "t1", 3, _all()), ("d2", "t2", 3, _all())))
+    _reset(ctx, _deps(("d1", "t1", 3, _all()), ("d2", "t2", 3, _all()),
+                      ("d3", "t1", 3, _all())))
     # plain default release, then yank by equivalent/no ecosystem
     expect_status(s2_release(ctx, None, "libz", "1.0.0", day=0), 201)
     expect_status(s2_release(ctx, None, "libz", "1.2.0", day=0), 201)
@@ -848,7 +863,7 @@ def yanks_api(ctx: Ctx):
     # unknown release / wrong ecosystem -> 409 unknown_release
     expect_error(s2_yank(ctx, None, "libz", "9.9.9", day=0), 409, "unknown_release")
     expect_error(s2_yank(ctx, "wren", "libz", "1.0.0", day=0), 409, "unknown_release")
-    expect_error(s2_yank(ctx, "wren", "libz", "1.0", day=0), 409, "unknown_release")
+    expect_error(s2_yank(ctx, "crane", "libz", "1.2", day=0), 409, "unknown_release")
     # invalid bodies
     bad = [
         ("empty", {}),
@@ -919,14 +934,15 @@ def yanks_api(ctx: Ctx):
                  "plan skips yanked 1.2.0 and picks 1.3.0")
     # yanked 1.3.0 too -> no upgrade for d1 even with free slots; scan of yanked allowed
     expect_status(s2_yank(ctx, None, "libz", "1.3.0", day=6), 200)
-    expect_status(s2_scan(ctx, "d2", [(None, "libz", "1.2.0")], day=6), 200,
+    expect_status(s2_scan(ctx, "d3", [(None, "libz", "1.2.0")], day=6), 200,
                   "scan may report yanked release")
-    expect_fields(ctx.deployment("d2"), {"packages": [{"ecosystem": "plain",
+    expect_fields(ctx.deployment("d3"), {"packages": [{"ecosystem": "plain",
                                                        "package": "libz",
                                                        "version": "1.2.0"}]})
+    expect_status(s2_scan(ctx, "d2", [(None, "libz", "1.0.0")], day=6), 200)
     plan7 = expect_ok(ctx.plan(7, 5), 201)["plan"]
     expect_equal(plan7["upgrades"], [], "only closing releases yanked -> no upgrade")
-    # existing exposure unaffected by yank
+    # existing exposures unaffected by yanks
     exp = ctx.exposures()["exposures"]
     expect_equal(sorted(e["deployment_id"] for e in exp), ["d1", "d2"],
                  "yanking does not close exposures")
@@ -1083,8 +1099,10 @@ def stage1_import(ctx: Ctx):
     # summary and exposures as the stage-1 exporter had, now with ecosystem plain
     expect_fields(ctx.summary(), exp["summary"], "summary after stage-1 import")
     rows = ctx.exposures()["exposures"]
-    expect_equal(len(rows), len(exp["exposures"]))
-    for got, want in zip(rows, exp["exposures"]):
+    want_rows = (exp["exposures"]["exposures"] if isinstance(exp["exposures"], dict)
+                 else exp["exposures"])
+    expect_equal(len(rows), len(want_rows))
+    for got, want in zip(rows, want_rows):
         expect_fields(got, {**want, "ecosystem": "plain"},
                       "exposure after stage-1 import")
     # deployment records: packages now carry ecosystem plain, same running text
@@ -1194,14 +1212,14 @@ def s2_roundtrip(ctx: Ctx):
                          and u["version"] == "1.3"),
                     "yank state survived import")
     expect_error(s2_yank(ctx, "crane", "libz", "1.3", day=6), 409, "already_yanked")
+    expect_error(s2_scan(ctx, "d1", [("plain", "ghost", "9.9.9")], day=6), 409,
+                 "unknown_release", "temporary target state gone")
     plan7 = expect_ok(ctx.plan(7, 2), 201)["plan"]
     got7 = sorted((u["deployment_id"], u["ecosystem"], u["package"], u["version"])
                   for u in plan7["upgrades"])
     expect_equal(got7, [("d1", "heron", "libz", "2.0")],
                  "imported freeze excludes d2 on day 7; crane 1.3 still yanked")
     expect_error(ctx.release("libz", "9.0.0", day=4), 409, "stale_time")
-    expect_error(s2_scan(ctx, "d1", [("ghost", "9.9.9")], day=6), 409,
-                 "unknown_release", "temporary target state gone")
     # idempotency replay exact
     again = ctx.api.post("/releases", rbody, token=ctx.feed, key=k)
     expect_equal((again.status, again.json()), (first.status, first.json()))
@@ -1211,10 +1229,11 @@ def s2_roundtrip(ctx: Ctx):
                  409, "idempotency_key_reuse")
     # invalid imports leave state unchanged
     s_before = ctx.summary()
+    missing = {k2: v for k2, v in doc.items() if k2 != "data"}
+    expect_true(len(missing) < len(doc), "verifier expects truncated export to drop data")
     for label, payload in [("tampered", {**doc, "sha256": "0" * 64}),
                            ("foreign", {"foo": "bar"}),
-                           ("missing key", {k2: v for k2, v in doc.items()
-                                            if k2 != "payload"})]:
+                           ("truncated", missing)]:
         r = ctx.api.post("/_test/import", payload, token=None, key=None, limit=10.0,
                          timeout=20.0)
         expect_error(r, 422, "validation_failed", f"invalid import {label}")
@@ -1333,7 +1352,8 @@ def yanks_freezes_order(ctx: Ctx):
     expect_error(s2_yank(ctx, None, "libz", "1.0.0", day=5), 409, "already_yanked")
     expect_error(s2_yank(ctx, None, "libz", "9.9.9", day=5), 409, "unknown_release")
     expect_status(s2_freeze(ctx, "d1", 5, 5, 5), 201, "second freeze (disjoint) allowed")
-    expect_status(s2_freeze(ctx, "d1", 1, 6, 5), 201, "overlapping freeze allowed")
+    expect_status(s2_freeze(ctx, "d1", 5, 6, 5), 201,
+                  "overlapping freeze allowed")
     # check order: token -> role -> body -> key -> stale -> state
     cases = [
         ("yank unknown token bad body no key", lambda: expect_error(

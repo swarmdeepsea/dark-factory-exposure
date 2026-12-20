@@ -600,7 +600,7 @@ def _run(ctx: Ctx) -> dict:
             r = ctx.post("/freezes", {"deployment_id": f["deployment_id"],
                                       "from": f["from"], "until": f["until"],
                                       "day": day}, token=ctx.ops)
-            expect_fields(expect_ok_status(r, 201, f"day {day} freeze {f}"),
+            expect_fields(expect_ok_status(r, 201, f"day {day} freeze {f}").json(),
                           {"freeze": {"deployment_id": f["deployment_id"],
                                       "from": f["from"], "until": f["until"],
                                       "day": day}})
