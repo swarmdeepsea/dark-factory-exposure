@@ -381,8 +381,31 @@ Reference starting-policy losses, default size (200 deployments, 8 teams, 60 pac
 | 2 | 188,147,019 | 321,877,347 | 299,740,873 | 346,668,346 | 1,156,433,585 |
 | total | 452,831,902 | 679,443,892 | 641,196,298 | 724,500,559 | 2,497,972,651 |
 
-Build losses and the single highest-value change will be added when the first stage-4
-handoff lands.
+Build losses, measured over HTTP against the committed snapshot `s4-851a8d6`
+(`run_http_metric_stage4.py`, same eight seeded quarters, default size, 90 days):
+
+| seed | standard | shared | staggered | interrupted | total |
+|---|---|---|---|---|---|
+| 1 | 153,647,821 | 198,437,496 | 173,790,098 | 252,257,399 | 778,132,814 |
+| 2 | 122,777,760 | 161,770,202 | 135,380,842 | 184,736,836 | 604,665,640 |
+| total | 276,425,581 | 360,207,698 | 309,170,940 | 436,994,235 | 1,382,798,454 |
+| reference total | 452,831,902 | 679,443,892 | 641,196,298 | 724,500,559 | 2,497,972,651 |
+| difference | -176,406,321 (-38.96%) | -319,236,194 (-46.98%) | -332,025,358 (-51.78%) | -287,506,324 (-39.68%) | -1,115,174,197 (-44.64%) |
+
+Every quarter is lower than the starting-policy reference (seed 1: -41.98%;
+seed 2: -47.71%); the build's world_4 rule checks pass on all eight (7647/6927/7997/
+7089/8053/7104/7791/6877 HTTP calls, slowest request 0.084–0.179 s).
+
+**Single highest-value change:** requirement-aware newest-compatible joint-upgrade
+bundles with shared-slot group scoring (choose the newest non-yanked target outside all
+current ranges; repair rule-3 requirements with newest compatible versions; score
+closed weight per slot; complete rule 4 when cost < slots), with stage-4 plan-day
+weighting using current severity/exploit `since`/acceptance coverage. This is the main
+reason the build beats the starting policy by 44.64%; stage-3's measured newest
+reference was -16.55% on six quarters and the stage-4 small-quarter newest reference
+343,229 vs start 375,670 (-8.6%). The build planner already implements this; keep it,
+and ensure weight profiles include fix_by+1/exploited_day/acceptance boundaries and
+advisory revision tokens so amendments invalidate cached closed weights.
 
 ## Build recheck on W4-A `03a35044e7475b465a1e89b62af6996c5c8331a4` (implementation `d2bd688`)
 
@@ -452,9 +475,41 @@ handoff lands.
   committed fix and clean rerun; no build finding from those logs.
 - Pending: build metric on the eight quarters; verifier final suite + timing outcome.
 
+## Final verdict on `851a8d68e0fbcb409a390c344e294ee48140d070`
+
+**Verdict: CLEAR — no open BLOCKER, MAJOR or MINOR stage-4 findings.**
+
+- **Revision:** `851a8d6` (implementation `d2bd688` + A4-01 stage-3 legacy import
+  floor fix) supersedes handoff `03a3504`. Frozen trees unchanged (diff vs `81466f5`,
+  `6c7a6be`, `cb9a242` all empty). Snapshot `snapshots/s4-851a8d6`; diff from
+  `03a3504` is only `stage-4/store.py` (`floors = (0, H, H)` for stage-3 documents) and
+  `ledger/stage-4/decisions.md`.
+- **Static review:** moment timelines/rebuild, same-day acceptance ordering, known
+  prefix cutoff/read-day truncation and cache invalidation, acceptance open check and
+  pair coverage, rule-4 acceptance exclusion, plan view/profile caching with amendment
+  revision keys, lazy upper-bound planner soundness, legacy floors and old-shape replay
+  all reviewed with no defect found.
+- **Independent probes:** `probe_stage4.py` on `s4-851a8d6`: **0 fails** (new-route
+  401/duplicate key/refusal caching/replay/caller scope/concurrency; heron/crane
+  amendment bounds and malformed ranges; same-day amendments; future withdrawal;
+  amendment-then-withdrawal fields; withdrawn/stale/not_exposed reuse; late scan before
+  publication and before withdrawal; via-changing and amended-history late scans; known
+  cut by plan with day0 late scan hidden/visible; team summary known 403; real stage-3
+  export import old-shape replay, floors 0/H/H, combined max(H, highest-14) after
+  advancing to day30, stage-4 amend+accept after import).
+- **Metric:** see table above — build total **1,382,798,454** vs starting-policy
+  reference **2,497,972,651** (-1,115,174,197, -44.64%), lower on all eight quarters.
+- **Dashboard:** critic Playwright review desktop 1440x900 and narrow 390x844 passed all
+  contract states (`ui-s4-851a8d6/report.json`); no clipping, external requests, page
+  errors or failed requests; only inherited expected error-flow 401/403 console lines
+  and favicon 404.
+- **Verifier PASS on `851a8d6` (`ee6d9df`):** isolated harness `exposure-s4-03` stages
+  1-4 pass, `claimed_stage: 4`; 124/124 API checks (`verifier-s4-04.log`); dashboard
+  desktop+narrow PASS; full-volume timing/concurrency PASS (`verifier-s4-timing-01.log`)
+  4,112 requests max 0.499 s, p95 0.011 s, slow=0, errors=0, 180/180 plan days,
+  50-way max 0.039 s; verifier quarter loss 426,765 vs 433,580. Host load 9.8–14.3.
+- **Stage-4 is CLEAR from critic and ready for lead freeze.**
+
 ## Next
 
-- Finish stage-4 reference losses (`metric_stage4.py`) on seeds 1-2 x four profiles;
-  when the first stage-4 build handoff lands, inspect diff, run independent probes for
-  R4-01..R4-08, measure build on identical quarters, review dashboard, and record tagged
-  findings/verdicts here.
+- Await lead freeze of stage 4; do not open any later stage without dispatch.
