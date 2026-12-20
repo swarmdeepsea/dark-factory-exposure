@@ -1033,6 +1033,116 @@ def conc_releases(ctx: Ctx):
                      f"p{i:02d} persisted")
 
 
+@check("export_concurrent_with_writes_self_consistent", "§1/§13 concurrent export")
+def export_concurrent(ctx: Ctx):
+    """F-01 regression: every GET /_test/export taken while writes are running must be a
+    self-consistent document that POST /_test/import accepts (204)."""
+    from common import expect_ok
+    teams = [{"team_id": "t1", "token": "pr-tt1"}]
+    deps = [{"deployment_id": f"d{i:03d}", "team_id": "t1", "criticality": 3,
+             "windows": [0, 1, 2, 3, 4, 5, 6]} for i in range(60)]
+    ctx.reset(make_reset(teams, deps, feed="pr-feed", scanner="pr-scanner",
+                         ops="pr-ops"))
+    pkgs = [f"p{i:02d}" for i in range(20)]
+    versions = ["0.5.0"] + [f"1.{i}.0" for i in range(15)]
+    for pkg in pkgs:
+        for v in versions:
+            expect_status(ctx.release(pkg, v, day=0), 201, f"setup release {pkg} {v}")
+    for pkg in pkgs:
+        for j in range(8):
+            resp = ctx.advisory(f"ADV-{pkg}-{j}", pkg,
+                                [{"introduced": "0.0.0", "fixed": "1.0.0"}],
+                                severity=30, day=0)
+            expect_status(resp, 201, f"setup advisory {pkg} {j}")
+    running = {p: "0.5.0" for p in pkgs}
+    for i in range(60):
+        ctx.ok_scan(f"d{i:03d}", running, day=0)
+    for day in range(12):
+        expect_status(ctx.plan(day, 100), 201, f"setup plan day {day}")
+    current_day = ctx.summary()["day"]
+    expect_equal(current_day, 11, "setup highest day")
+    stop = threading.Event()
+    writer_stats = {"ok": 0, "err": 0}
+    docs: list[tuple[int, str]] = []
+    lock = threading.Lock()
+
+    def writer(idx: int):
+        api = Api(ctx.base_url)
+        try:
+            n = 0
+            pkg = f"racepkg{idx}"
+            while not stop.is_set():
+                r = api.post("/releases",
+                             {"package": pkg, "version": f"0.{n}.0", "day": current_day},
+                             token=ctx.feed, limit=5.0, timeout=10.0)
+                if r.status == 201:
+                    writer_stats["ok"] += 1
+                else:
+                    writer_stats["err"] += 1
+                n += 1
+        finally:
+            api.close()
+
+    def exporter():
+        api = Api(ctx.base_url)
+        local = []
+        try:
+            for _ in range(25):
+                r = api.get("/_test/export", token=None, limit=10.0, timeout=15.0)
+                local.append((r.status, r.text))
+        finally:
+            api.close()
+        with lock:
+            docs.extend(local)
+
+    wt = [threading.Thread(target=writer, args=(i,), daemon=True) for i in range(2)]
+    for t in wt:
+        t.start()
+    time.sleep(0.05)
+    et = [threading.Thread(target=exporter) for _ in range(4)]
+    for t in et:
+        t.start()
+    for t in et:
+        t.join(timeout=60)
+    stop.set()
+    for t in wt:
+        t.join(timeout=10)
+    expect_true(writer_stats["ok"] > 0,
+                f"writers made no accepted progress during export: {writer_stats}")
+    expect_true(len(docs) == 100, f"collected {len(docs)} exports, expected 100")
+    bad_status = [s for s, _ in docs if s != 200]
+    expect_true(not bad_status, f"export statuses not 200: {bad_status[:5]}")
+    failures = []
+    for idx, (_, text) in enumerate(docs):
+        r = ctx.api.post("/_test/import", None, token=None, key=None, raw=text,
+                         limit=10.0, timeout=20.0)
+        if r.status != 204:
+            failures.append((idx, r.status, r.text[:140]))
+    expect_true(not failures,
+                f"{len(failures)}/{len(docs)} exports from concurrent writes failed to "
+                f"import (writer accepted {writer_stats['ok']}): {failures[:5]}")
+
+
+@check("strict_path_trailing_slash_404", "§4/lead ruling 8 strict routing")
+def trailing_slash(ctx: Ctx):
+    _setup_basic(ctx)
+    cases = [
+        ("GET", "/summary/", None, ctx.ops),
+        ("GET", "/exposures/", None, ctx.ops),
+        ("GET", "/health/", None, None),
+        ("GET", "/deployments/d1/", None, ctx.ops),
+        ("GET", "/advisories/A1/", None, ctx.ops),
+        ("POST", "/releases/", {"package": "libq", "version": "1.0.0", "day": 0},
+         ctx.feed),
+    ]
+    for method, path, body, token in cases:
+        if method == "GET":
+            resp = ctx.get(path, token=token)
+        else:
+            resp = ctx.post(path, body, token=token)
+        expect_error(resp, 404, "not_found", f"trailing slash path {method} {path}")
+
+
 @check("unknown_route_method_and_malformed_path_404", "§4/lead ruling 8")
 def unknown_routes(ctx: Ctx):
     _setup_basic(ctx)
