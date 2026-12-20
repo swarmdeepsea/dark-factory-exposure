@@ -410,3 +410,78 @@ tolerance; query-param validation.
 9. Whether `GET /health` must ignore auth headers; response body unspecified.
 10. Duplicate `deployments`/`teams` ordering in reset (not ordered) and whether package list
     order in scan request matters (response/GET is package order).
+
+## Verifier coverage reconciliation (22:18 local)
+
+Verifier now has on disk `checks_api.py`, `checks_fleet.py`, `checks_resilience.py`,
+`checks_quarter.py`, `timing_check.py`, `runbook.md`. Mapping against the gap list:
+
+- Covered by verifier checks now: G-01..G-04, G-05, G-06, G-07, G-08, G-09, G-10, G-11,
+  G-12, G-14, G-15, G-16, G-17, G-18, G-19, G-20, G-21, G-22, G-23, G-24, G-25, G-28,
+  G-29, G-30, G-31, G-32, G-33, G-34 (incl. timing_check full volume + concurrency),
+  G-36, G-37, G-38; plus quarter model/policy/loss-vs-starting on a 28-day seeded quarter
+  (G-26 partly).
+- Still not exercised by shipped or on-disk verifier checks (keep on the review list):
+  - **R-01 [MAJOR] G-26 remainder:** quarter loss measured only on a 28-day custom quarter
+    and one small seeded quarter, not on `world_1.make_quarter(seed)` defaults (200
+    deployments / 60 packages / 400 advisories / 90 days) or the largest profile
+    (300/100/600/180); the critic's metric run below fills this on the build.
+  - **R-02 [MINOR] G-13 remainder:** token string reuse after `POST /_test/reset` (lead
+    ruling 2 says strings may be reused after reset) — not explicitly probed; reset check
+    only verifies old tokens 401 and new tokens work.
+  - **R-03 [MINOR] G-35 remainder:** `RUN.md` command executed verbatim and isolated-mode
+    no-outbound startup are not in the verifier Python checks (runbook runs RUN.md steps
+    manually + harness isolated; final harness isolated run is the authoritative check).
+  - **R-04 [MINOR] G-11/G-37 residue:** `GET /health` with a bogus `Authorization` header
+    (ruling 8: ignored) and reset with a bogus `Authorization` header not explicitly probed.
+  - **R-05 [MINOR] G-23 residue:** unknown extra query parameters on `GET /exposures`
+    ignored (ruling 5) — confirm by probe.
+  - **R-06 [MINOR] G-32 residue:** import of a *tampered valid export* (one field mutated)
+    if the implementation uses a checksum; verifier checks arbitrary invalid documents and
+    possibly mutated docs — verify the actual scope when reviewing `checks_resilience.py`.
+
+## Metric measurement — quarter loss (§11, §14)
+
+Tool: `/Users/safwaan/dark-factory/seats/critic/metric_stage1.py` (critic-owned, not
+product code). It plays `world_1.make_quarter(seed)` (defaults: 200 deployments, 8 teams,
+60 packages, 400 advisories, 90 days) through `world_1.World` + `world_1.audit`, so every
+plan is checked against §1 rules 3/4 and every reported exposure/deployment/summary/
+advisory against the world truth. The in-process reference service implements the §14
+starting policy exactly.
+
+### Reference starting policy vs candidate planner changes — seeds 1..10
+
+| policy | sum of losses (10 seeds) | change vs §14 start | per-seed change range |
+|---|---:|---:|---:|
+| §14 starting policy (oldest closer, per-exposure rank) | 691,762,609 | — | — |
+| single change: highest-version closer target (keep §14 ranking) | 366,054,544 | **-47.08%** | -38.29% .. -53.94% |
+| target highest-version closer + rank `(deployment,package)` by weight closed (lead ruling 7) | 337,098,498 | **-51.27%** | -45.08% .. -59.38% |
+
+Per-seed losses (start / highest-closer / lead-ruling-7):
+1: 71,929,400 / 39,944,832 / 39,501,711
+2: 71,666,129 / 36,219,414 / 34,399,880
+3: 79,355,806 / 43,458,034 / 38,507,265
+4: 65,829,032 / 35,499,998 / 34,773,406
+5: 69,922,675 / 33,226,714 / 28,399,329
+6: 60,184,221 / 31,046,119 / 27,055,807
+7: 80,301,721 / 42,779,918 / 38,813,439
+8: 59,820,337 / 32,568,384 / 31,507,799
+9: 67,801,543 / 31,227,973 / 28,816,734
+10: 64,951,745 / 40,083,158 / 35,323,128
+
+**Single highest-value change proposed:** when a plan upgrades a `(deployment, package)`,
+choose the **highest-version released version newer than running that closes the ranked
+advisory** (newest release, not oldest). It obeys §1 rule 3 (any released newer version is
+allowed; the pair still gets at most one upgrade) and rule 4 (it always closes the exposure
+that caused the pair to be eligible), and measured **-47.08%** quarter loss across 10 seeds
+because newer releases are outside the ranges of future advisories that fix at past
+releases. Ruling 7 already adopts this plus weight-closed pair ranking (`group_newest`
+above, -51.27%); the remaining tie-break difference (ruling: newest version on equal weight;
+my reference candidate also prefers more closures before newest) matters only for zero/
+equal-weight ties — the build should follow ruling 7.
+
+- Validation: both candidate policies passed `world_1.World` rule checks and
+  `world_1.audit` on every seed above (no rule break, no misreported exposure/summary).
+- Repetition: repeated run on seed 1 (small + default) returned identical loss; deterministic.
+- **Current build vs reference on identical repeated seeds:** pending the builder handoff;
+  will append measured numbers here and report to lead/builder.
