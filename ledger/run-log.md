@@ -17,3 +17,5 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 
 | Stage | Defect | Caught by | Fix round | Resolution |
 |---|---|---|---|---|
+| stage-1 | F-01 [BLOCKER] `GET /_test/export` race under concurrent writes: checksum computed under lock, payload serialized outside it; 8/128 exported docs failed re-import (breaks §1 concurrency, §13 state transfer) | @critic | 1 of 3 (in progress) | Assigned to @builder fix round 1; verifier adding concurrent-export regression check |
+| stage-1 | F-02 [MINOR] `GET /summary/` returned 200 because `app.py` stripped trailing `/`; ruling 8 requires unknown path -> 404 `not_found` | @critic | 1 of 3 (in progress) | Assigned to @builder fix round 1 with F-01 |
