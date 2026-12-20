@@ -8,12 +8,13 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 |---|---|---|---|---|
 | stage-1 | 2026-12-20T16:39:00Z | 2026-12-20T16:56:10Z | 1 | stage-1 tree `81466f59ccf940cd6cf2467498b1b66a9f175a14` (fix round 1 on top of `b538548`); verifier PASS on 81466f5, isolated check `exposure-s1-03` claimed stage 1 (8/8, stage-2 probe fail, no overshoot), 69/69 own checks, timing/volume PASS; critic CLEAR on 81466f5, quarter loss -51.27% vs §14 baseline; frozen |
 | stage-2 | 2026-12-20T16:56:50Z | 2026-12-20T17:15:00Z | 0 | stage-2 tree `6c7a6bee7691123f9356029a7875d1dfd77e0df6`; verifier PASS on 6c7a6be, isolated check `exposure-s2-02` claimed stage 2 (stage 1 8/8, stage 2 12/12, stage 3 probe fail), 91/91 own checks, browser dashboard checks + timing/volume PASS; critic CLEAR on 6c7a6be, quarter loss -59.69% vs stage-2 starting policy; 3 optional MINOR polish notes recorded unfixed; frozen |
-| stage-3 | 2026-12-20T17:15:43Z | — | 0 | stage-3 baseline copied from frozen stage-2 (`077528a`); criteria committed; W3-A/W3-B/W3-C to be dispatched |
+| stage-3 | 2026-12-20T17:15:43Z | 2026-12-20T18:24:00Z | 2 | stage-3 tree `cb9a2425333add87fbe558f9aced55b7158fc658` (fix round 2 on top of `9ee8b81` / `9f84b16`); verifier PASS on cb9a242, isolated check `exposure-s3-04` claimed stage 3 (stages 1 8/8, 2 12/12, 3 6/6, stage 4 probe fail), 103/103 own checks, dashboard + timing/concurrency PASS; critic CLEAR on cb9a242, F3-01 fixed, six-quarter loss -55.58% vs starting policy; frozen |
 
 ## Work-unit timing summary
 
 - stage-1: started 16:39:00Z, frozen 16:56:10Z — 17 min 10 s, 1 fix round (of 3).
 - stage-2: started 16:56:50Z, frozen 17:15:00Z — 18 min 10 s, 0 fix rounds.
+- stage-3: started 17:15:43Z, frozen 18:24:00Z — 1 h 8 min 17 s, 2 fix rounds (of 3).
 
 ## Notes
 
@@ -30,6 +31,8 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 - 2026-12-20T17:32Z: @builder handed off W3-A revision `9f84b1682ab71e723497d12f1fe90bd8df64df00` (stage-3/ 9 files + ledger/stage-3/decisions.md; stages 1-2 zero diff); builder self-check host run `exposure-s3-01` claimed stage 3. Verifier and critic rechecking.
 - 2026-12-20T17:37Z: @critic review on 9f84b16: clean API/dashboard/metric (-55.58% on six world_3 profile quarters) but F3-01 [BLOCKER] plan latency 1.136 s / 1.876 s at full volume (limit 1 s); fix round 1 assigned to @builder.
 - 2026-12-20T17:52Z: fix round 1 `9ee8b81`; @critic recheck F3-01 STILL OPEN (timing-04 0.956 s PASS thin, timing-05 FAIL 1.172 s cold day 0 slots=1); fix round 2 assigned (lazy/upper-bound planner, target <=0.4 s).
+- 2026-12-20T18:15Z: fix round 2 `cb9a242` (lazy upper-bound planner); @critic CLEAR (`50f648f`), @verifier PASS (`6780a97`, isolated `exposure-s3-04` claimed stage 3, 103/103 checks, dashboard + timing PASS with clean max 0.443 s run; one timing run aborted under unrelated host load spike, check-side early-abort fixed).
+- 2026-12-20T18:24:00Z: Stage 3 frozen at stage-3 tree `cb9a242`; stage-3/ must not change from here on.
 
 ## Defects caught
 
@@ -38,4 +41,4 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 | stage-1 | F-01 [BLOCKER] `GET /_test/export` race under concurrent writes: checksum computed under lock, payload serialized outside it; 8/128 exported docs failed re-import (breaks §1 concurrency, §13 state transfer) | @critic (independently reproduced by @verifier: 13/160) | 1 of 3 | Fixed in `81466f5` (deep-copy events under lock); critic recheck 0 mismatches across 3 runs; verifier recheck 0/160 mismatches, 100/100 concurrent exports importable |
 | stage-1 | F-02 [MINOR] `GET /summary/` returned 200 because `app.py` stripped trailing `/`; ruling 8 requires unknown path -> 404 `not_found` | @critic (confirmed by @verifier) | 1 of 3 | Fixed in `81466f5` (strict routing); critic and verifier rechecks verified 404 on trailing-slash paths |
 | stage-2 | U2-01..U2-03 [MINOR, optional polish] dashboard raw API error wording; "50 exposures shown" hint vs summary count; favicon 404 console noise | @critic | 0 (not required) | Recorded, left unchanged; no BLOCKER/MAJOR, critic CLEAR |
-| stage-3 | F3-01 [BLOCKER] plan latency exceeds 1 s at full volume (`verifier-s3-timing-01.log`: day 76 slots=1 1.136 s, day 124 slots=1 1.876 s; breaks §2 per-request timeout) | @critic | 2 of 3 (in progress) | Round 1 `9ee8b81` pruned dead branches/cached but still FAIL on recheck (`verifier-s3-timing-05.log` max 1.172 s cold day 0 slots=1; timing-04 0.956 s); round 2 assigned: lazy/upper-bound planner target <=0.4 s |
+| stage-3 | F3-01 [BLOCKER] plan latency exceeds 1 s at full volume (`verifier-s3-timing-01.log`: day 76 slots=1 1.136 s, day 124 slots=1 1.876 s; breaks §2 per-request timeout) | @critic | 2 of 3 | Round 1 `9ee8b81` pruned dead branches/cached but still failed on recheck (timing-05 1.172 s cold day 0); round 2 `cb9a242` lazy upper-bound planner; critic CLEAR, verifier timing PASS (clean runs max 0.443 s, 0.702 s, 0.783 s), six-quarter losses identical; resolved |
