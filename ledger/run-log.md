@@ -26,6 +26,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 - 2026-12-20T17:11Z: @builder handed off W2-A revision `6c7a6bee7691123f9356029a7875d1dfd77e0df6` (stage-2/ 9 files + ledger/stage-2/decisions.md; stage-1 zero diff); builder self-check host run `exposure-s2-01` claimed stage 2; builder world_2 seeds 1..5 loss 120,732,483 (-58.91% vs starting policy). Verifier and critic rechecking.
 - 2026-12-20T17:14Z: @verifier PASS on 6c7a6be (`90e244b`; isolated `exposure-s2-02` claimed stage 2, 91/91 own checks, dashboard browser checks and timing/volume PASS); @critic CLEAR on 6c7a6be (`9a59b1c`; 10-seed loss 224,597,710 vs 557,222,403 starting policy, -59.69%; dashboard pass with 3 optional MINOR notes).
 - 2026-12-20T17:15:00Z: Stage 2 frozen at stage-2 tree `6c7a6be`; stage-2/ must not change from here on.
+- 2026-12-20T17:17Z: Stage 3 opened: baseline copy `077528a`, criteria `abeb3be`; @critic posted stage-3 gap list G3-01..G3-18 (`cc6c35a`); lead rulings committed `19c01e2`; @verifier stage-3 checks in progress.
 
 ## Defects caught
 
