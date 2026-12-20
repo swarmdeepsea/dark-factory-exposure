@@ -28,6 +28,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 - 2026-12-20T17:15:00Z: Stage 2 frozen at stage-2 tree `6c7a6be`; stage-2/ must not change from here on.
 - 2026-12-20T17:17Z: Stage 3 opened: baseline copy `077528a`, criteria `abeb3be`; @critic posted stage-3 gap list G3-01..G3-18 (`cc6c35a`); lead rulings committed `19c01e2`; @verifier committed stage-3 checks `a6b71cf` before implementation.
 - 2026-12-20T17:32Z: @builder handed off W3-A revision `9f84b1682ab71e723497d12f1fe90bd8df64df00` (stage-3/ 9 files + ledger/stage-3/decisions.md; stages 1-2 zero diff); builder self-check host run `exposure-s3-01` claimed stage 3. Verifier and critic rechecking.
+- 2026-12-20T17:37Z: @critic review on 9f84b16: clean API/dashboard/metric (-55.58% on six world_3 profile quarters) but F3-01 [BLOCKER] plan latency 1.136 s / 1.876 s at full volume (limit 1 s); fix round 1 assigned to @builder.
 
 ## Defects caught
 
@@ -36,3 +37,4 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 | stage-1 | F-01 [BLOCKER] `GET /_test/export` race under concurrent writes: checksum computed under lock, payload serialized outside it; 8/128 exported docs failed re-import (breaks §1 concurrency, §13 state transfer) | @critic (independently reproduced by @verifier: 13/160) | 1 of 3 | Fixed in `81466f5` (deep-copy events under lock); critic recheck 0 mismatches across 3 runs; verifier recheck 0/160 mismatches, 100/100 concurrent exports importable |
 | stage-1 | F-02 [MINOR] `GET /summary/` returned 200 because `app.py` stripped trailing `/`; ruling 8 requires unknown path -> 404 `not_found` | @critic (confirmed by @verifier) | 1 of 3 | Fixed in `81466f5` (strict routing); critic and verifier rechecks verified 404 on trailing-slash paths |
 | stage-2 | U2-01..U2-03 [MINOR, optional polish] dashboard raw API error wording; "50 exposures shown" hint vs summary count; favicon 404 console noise | @critic | 0 (not required) | Recorded, left unchanged; no BLOCKER/MAJOR, critic CLEAR |
+| stage-3 | F3-01 [BLOCKER] plan latency exceeds 1 s at full volume (`verifier-s3-timing-01.log`: day 76 slots=1 1.136 s, day 124 slots=1 1.876 s; breaks §2 per-request timeout) | @critic | 1 of 3 (in progress) | Assigned to @builder fix round 1 (lazy/pruned requirement-aware planner); verifier recheck pending on fix commit |
