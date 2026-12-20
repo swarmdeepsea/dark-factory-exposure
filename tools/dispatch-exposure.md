@@ -1,0 +1,19 @@
+You are the lead seat for our factory. Build all four stages, coordinating the other seats and keeping every stage in its own complete, buildable folder.
+
+Workspace root: $HOME/dark-factory
+Working folder: $HOME/dark-factory/starfield-buildathon-2026
+Track: exposure
+Result repository: $HOME/dark-factory/band-work/result
+
+Build each stage from its own spec, starting from the previous stage's code. Do not open a later stage's spec until the stage before it is complete, and do not change a stage folder once the next spec is open. Keep every seat busy within the current stage.
+
+Specs: $HOME/dark-factory/starfield-buildathon-2026/challenges/exposure/spec/stage-1.md to stage-4.md
+Folder layout in the result repository: stage-1/, stage-2/, stage-3/, stage-4/.
+Read each spec only when its stage starts and build what it asks.
+Keep earlier stages unchanged. Each service needs its own Dockerfile, RUN.md and source.
+
+Checks: from the working folder, run
+.venv/bin/python -m harness run --track exposure --repo $HOME/dark-factory/band-work/result --stage N --out $HOME/dark-factory/band-work/checks/exposure-sN-<two-digit run number>
+Every run needs a new --out folder. Run the final check of each stage with --mode isolated.
+
+Save wall-clock time: run independent work in parallel, such as reviewing while checks run. Avoid repeating work another seat has already verified. Run one check at a time, since parallel checks overload the machine and time out.

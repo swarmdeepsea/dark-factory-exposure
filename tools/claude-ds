@@ -1,0 +1,28 @@
+#!/bin/zsh
+# Runs Claude Code for the Dark Factory seats on DeepSeek, with an isolated, empty config.
+DEEPSEEK_API_KEY="$(grep -E '^DEEPSEEK_API_KEY=' "$HOME/deepseek/.env" | head -1 | cut -d= -f2- | tr -d "\"' ")"
+export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
+export ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY"
+export ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"
+export CLAUDE_CONFIG_DIR="$HOME/.claude-darkfactory"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="deepseek-flash"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="deepseek-flash"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-flash"
+export CLAUDE_CODE_SUBAGENT_MODEL="deepseek-flash"
+export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+# Seats run in bypassPermissions (the auto-mode classifier can't run on DeepSeek); the
+# deny list in $CLAUDE_CONFIG_DIR/settings.json still applies. Strip any caller-given mode.
+typeset -a args
+args=()
+while (( $# > 0 )); do
+  case "$1" in
+    --permission-mode)
+      shift; (( $# > 0 )) && shift ;;
+    --permission-mode=*|--dangerously-skip-permissions)
+      shift ;;
+    *)
+      args+=("$1"); shift ;;
+  esac
+done
+args+=(--permission-mode bypassPermissions)
+exec "$HOME/.local/share/claude/versions/2.1.332" "${args[@]}"

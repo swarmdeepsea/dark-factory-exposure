@@ -1,0 +1,15 @@
+{
+  "workspace": "/Users/safwaan/dark-factory/band-work/result",
+  "sessions": 4,
+  "models": {
+    "deepseek-flash": {
+      "input": 2099345,
+      "cache_write": 0,
+      "cache_read": 753874688,
+      "output": 2527210,
+      "first": "2026-12-20T16:37:47.111Z",
+      "last": "2026-12-20T18:57:59.967Z",
+      "sessions": 4
+    }
+  }
+}

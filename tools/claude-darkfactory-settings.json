@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "Bash(git push:*)", "Bash(git remote add:*)", "Bash(git remote set-url:*)",
+      "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(rm -fr:*)", "Bash(rm -r /:*)",
+      "Bash(gh:*)", "Bash(security:*)", "Bash(launchctl:*)", "Bash(osascript:*)", "Bash(defaults write:*)",
+      "Bash(band agent:*)", "Bash(band daemon:*)",
+      "Read(~/.ssh/**)", "Read(~/.charter/**)", "Read(~/.config/gh/**)", "Read(~/deepseek/.env)", "Read(~/trade-notes/.env)",
+      "Read(~/sandbox/litecoin-payout-wallet/**)", "Read(~/Library/Keychains/**)", "Read(~/.claude/**)", "Read(~/.jam/**)",
+      "Edit(~/.ssh/**)", "Edit(~/.claude/**)", "Edit(~/.jam/**)", "Edit(~/.zshrc)", "Edit(~/.zprofile)"
+    ]
+  }
+}
