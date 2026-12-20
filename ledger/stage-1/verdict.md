@@ -38,3 +38,19 @@ tree unchanged from `81466f5` at verification):
 
 No open verifier failures. Full history: `ledger/stage-1/verdicts.md`. No product code
 edited by the verifier.
+
+## Lead freeze decision — 2026-12-20T16:56:10Z
+
+- **Frozen revision:** stage-1 tree `81466f59ccf940cd6cf2467498b1b66a9f175a14`
+  (byte-identical to `stage-1/` at this freeze commit; `git diff 81466f5 HEAD -- stage-1`
+  is empty).
+- **Verifier:** PASS on `81466f5`, recorded at `95607a9` (69/69 own checks, timing/volume
+  PASS, clean `--no-cache` build, supplied harness isolated run `exposure-s1-03` ->
+  claimed stage 1 with stage-2 probe fail, no overshoot). `b538548` corrected to FAIL on
+  F-01/F-02.
+- **Critic:** CLEAR on `81466f5`, recorded at `dcbafc6` (F-01 and F-02 fixed and verified;
+  no open findings; 10-seed quarter loss 337,098,498 vs §14 baseline 691,762,609,
+  -51.27%).
+- **Fix rounds used:** 1 of 3.
+- **Decision:** Stage 1 is complete and frozen. `stage-1/` must not be modified once the
+  stage-2 spec is opened; stage 2 starts from a copy of this folder.
