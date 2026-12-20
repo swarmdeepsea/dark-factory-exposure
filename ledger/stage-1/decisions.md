@@ -105,6 +105,17 @@ test material was opened.
   onward, and no future-dated change can exist after acceptance). Summary is cached per
   state version and invalidated on every non-refusal event.
 
+## Fix round 1 (W1-A, F-01 / F-02)
+
+- **F-01 (BLOCKER, export race):** `build_export_document` now deep-copies `state.events`
+  while still under the state lock, so the returned document, its checksum and later
+  serialization outside the lock are isolated from concurrent writes. Import validation
+  and checksum are unchanged. Regression check:
+  `ledger/stage-1/builder-checks/test_concurrent_export.py`.
+- **F-02 (MINOR, trailing slash):** `app.py` no longer strips trailing `/`; paths route
+  strictly, so `/summary/` and other trailing-slash paths return the JSON
+  `404 not_found` envelope per lead ruling 8.
+
 ## What I did not do
 
 - Did not implement any stage-2+ feature (no ecosystems, shared-slot upgrades, dashboard,

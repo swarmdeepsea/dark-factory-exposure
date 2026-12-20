@@ -69,8 +69,6 @@ class Handler(BaseHTTPRequestHandler):
         raw_body = self._read_body()
         parsed = urlsplit(self.path)
         path = parsed.path
-        if len(path) > 1 and path.endswith("/"):
-            path = path.rstrip("/") or "/"
         with store.lock:
             try:
                 if raw_body is None:

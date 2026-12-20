@@ -9,6 +9,7 @@ are ignored on load.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -33,7 +34,11 @@ def _sha256(value) -> str:
 
 
 def build_export_document(state: State) -> dict:
-    payload = {"events": state.events, "highest_day": state.highest_day}
+    # Fully isolate the document from live state: the caller serialises the
+    # returned document after releasing the state lock, while concurrent
+    # requests may append to state.events or replace state.  The deep copy
+    # keeps the document exactly what was hashed.
+    payload = {"events": copy.deepcopy(state.events), "highest_day": state.highest_day}
     digest = _sha256({"format": FORMAT, "version": VERSION, "payload": payload})
     return {"format": FORMAT, "version": VERSION, "payload": payload, "sha256": digest}
 
