@@ -309,3 +309,46 @@ Still not exercised by shipped or on-disk verifier checks (critic focus):
 - Note: lead ruling 8 plan-order weight for multi-upgrade closure sets attributes weight by
   slot group including requirement-only companions; verifier policy check enforces it; our
   reference planner does not need order for loss, but builder must order upgrades as ruled.
+
+## Metric reference — stage-3 starting policy vs requirement-aware newest joint upgrades
+
+Tool: `/Users/safwaan/dark-factory/seats/critic/metric_stage3.py` (in-process reference
+service validated through `world_3.World` rule 3/4 conflict/closing checks and daily
+via/exposure comparisons; never product code). Quarters: identical
+`world_3.make_quarter(seed, profile=...)` defaults (200 deployments, 8 teams, 60 packages,
+400 advisories, 90 days) for profiles `standard`, `shared`, `staggered`, seeds 1 and 2.
+`start` implements lead ruling 1 literally (ranked walk, oldest rule-3-allowed single
+upgrade, restart, minimum-cardinality closure set, tie-break lexicographically smallest
+sorted `(package, ecosystem, version-order)` tuple). `newest` is the single proposed
+change: same walk/closure structure but prefers the newest released, non-yanked version
+that closes the exposure and can be carried out jointly with requirement repairs (newest
+compatible dependency upgrades too), using the same shared-slot costing and rule 3/4
+checks.
+
+| seed | profile | starting policy | newest joint-upgrade policy | reduction |
+|---:|---|---:|---:|---:|
+| 1 | standard | 224,254,905 | 171,447,567 | 23.55% |
+| 1 | shared | 321,947,473 | 273,118,822 | 15.17% |
+| 1 | staggered | 315,087,379 | 266,256,135 | 15.50% |
+| 2 | standard | 190,237,627 | 146,820,589 | 22.82% |
+| 2 | shared | 316,175,777 | 271,075,830 | 14.26% |
+| 2 | staggered | 301,897,251 | 264,520,136 | 12.38% |
+| — | **standard total** | **414,492,532** | **318,268,156** | **23.21%** |
+| — | **shared total** | **638,123,250** | **544,194,652** | **14.72%** |
+| — | **staggered total** | **616,984,630** | **530,776,271** | **13.97%** |
+| — | **all six** | **1,669,600,412** | **1,393,239,079** | **16.55%** |
+
+- Mean held-score formula `100*(start-loss)/start` over these six quarters = **17.28/100**.
+- **Single highest-value change proposed:** requirement-aware joint upgrades targeting
+  the newest compatible releases — when an upgrade breaks (or has) requirements, include
+  the needed companion upgrades in the same joint set, preferring the newest released,
+  non-yanked target and dependency versions that satisfy rule 3, instead of the starting
+  policy's oldest compatible version. This respects shared-slot costing, rule 3
+  requirements, rule 4 closure sets, yanks and freezes (all plans passed `world_3.World`
+  checks). Bundle-wave profiles (`shared`/`staggered`) show 12–15% loss reduction;
+  standard 23%; all six 16.55%.
+- Build losses on the same quarters will be appended once the stage-3 build is committed.
+- Note: `newest` currently chooses the first feasible newest target with a minimal
+  requirement repair; a planner may additionally group same-version joint sets across
+  deployments for shared slots (the starting policy already shares identical groups when
+  the same versions are chosen).
