@@ -432,8 +432,13 @@ handoff lands.
   team summary known 403, real stage-3 export import old-shape replay/new fields, floors
   and combined `max(floor 5, highest-14)` after advancing to day 30, stage-4 amendment +
   acceptance after import.
-- Pending: nested legacy floor check; build metric on the eight quarters; dashboard
-  desktop/narrow regression; verifier 125-check suite + timing outcome.
+- **Superseding revision `851a8d6`:** builder changed `stage-4/store.py` stage-3 import
+  floors to `(0, highest_day, highest_day)` (full history restored, as-of floor 0) per
+  ruling A4-01; snapshot `snapshots/s4-851a8d6`; probe suite rerun **0 fails**. The
+  nested history-floor concern is resolved. All other findings above apply unchanged
+  (diff is only `store.py` 3 lines + decisions).
+- Pending: build metric on the eight quarters; dashboard desktop/narrow regression;
+  verifier 125-check suite + timing outcome.
 
 ## Next
 
