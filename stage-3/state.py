@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 from bisect import bisect_left, bisect_right
+from operator import itemgetter
 
 from validation import (
     ApiError,
@@ -83,13 +84,14 @@ class View:
 class PlanContext:
     """Per-plan cached deployment requirement/release information for fast searches."""
 
-    __slots__ = ("state", "view", "dep_cache", "newer_cache")
+    __slots__ = ("state", "view", "dep_cache", "newer_cache", "feasible_cache")
 
     def __init__(self, state, view):
         self.state = state
         self.view = view
         self.dep_cache = {}
         self.newer_cache = {}
+        self.feasible_cache = {}
 
     def dep_info(self, deployment_id: str):
         cached = self.dep_cache.get(deployment_id)
@@ -109,6 +111,25 @@ class PlanContext:
         cached = (running, reverse)
         self.dep_cache[deployment_id] = cached
         return cached
+
+    def release_feasible(self, deployment_id: str, pkg: tuple[str, str],
+                         version_key) -> bool:
+        """A release requiring a package the deployment does not run can never be
+        part of a rule-3-valid upgrade set (absent packages cannot be upgraded)."""
+        cache_key = (deployment_id, pkg, version_key)
+        cached = self.feasible_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        running, _reverse = self.dep_info(deployment_id)
+        record = self.state.releases.get(pkg, {}).get(version_key)
+        result = record is not None
+        if result:
+            for dep_key, _intro, _fixed in record.get("_req_parsed", ()):
+                if dep_key not in running:
+                    result = False
+                    break
+        self.feasible_cache[cache_key] = result
+        return result
 
     def newer_list(self, pkg: tuple[str, str], running_text: str):
         cache_key = (pkg, running_text)
@@ -176,6 +197,10 @@ class State:
         self.view_days: list[int] = []
         self.view_day: int = 0
         self.history_floor: int = 0
+        self._bundle_cache: dict = {}
+        self._weights_cache: dict = {}
+        self._candidate_version_cache: dict = {}
+        self._pkg_revision: dict = {}
 
     # ---- reset / init --------------------------------------------------------------
 
@@ -213,6 +238,10 @@ class State:
         self._version_cache = {}
         self._summary_cache = None
         self.history_floor = 0
+        self._bundle_cache = {}
+        self._weights_cache = {}
+        self._candidate_version_cache = {}
+        self._pkg_revision = {}
         self.views = {0: View(self.deployments, self.open_exposures,
                               self.advisories, self.advisories_by_package)}
         self.view_days = [0]
@@ -394,20 +423,35 @@ class State:
                            weighted_advisories: list, day: int):
         """For each open exposure on package_key, compute closed weights over non-yanked
         releases newer than the running version via merged range difference arrays."""
-        ecosystem, package = package_key
+        ecosystem = package_key[0]
         running = dep["packages"].get(package_key)
         if running is None:
             return None
         running_key = order_key(ecosystem, running)
-        keys, records = self.version_lists(package_key)
-        # drop yanked and non-newer entries into candidate lists
-        candidates = [(v_key, record["version"])
-                      for v_key, record in zip(keys, records)
-                      if not record["yanked"] and v_key > running_key]
-        if not candidates:
+        version_cache_key = (package_key, running_key,
+                             self._pkg_revision.get(package_key, 0))
+        cached_versions = self._candidate_version_cache.get(version_cache_key)
+        if cached_versions is None:
+            keys, records = self.version_lists(package_key)
+            start = bisect_right(keys, running_key)
+            if start >= len(keys):
+                self._candidate_version_cache[version_cache_key] = ([], [])
+                return None
+            cand_keys = []
+            cand_texts = []
+            for index in range(start, len(keys)):
+                record = records[index]
+                if not record["yanked"]:
+                    cand_keys.append(keys[index])
+                    cand_texts.append(record["version"])
+            cached_versions = (cand_keys, cand_texts)
+            if len(self._candidate_version_cache) > 5000:
+                self._candidate_version_cache.clear()
+            self._candidate_version_cache[version_cache_key] = cached_versions
+        cand_keys, cand_texts = cached_versions
+        count = len(cand_keys)
+        if count == 0:
             return None
-        cand_keys = [v_key for v_key, _ in candidates]
-        count = len(candidates)
         diff_weight = [0] * (count + 1)
         diff_covered = [0] * (count + 1)
         total_weight = 0
@@ -421,15 +465,17 @@ class State:
                     spans.append((lo, hi))
             if not spans:
                 continue
-            spans.sort()
-            merged = []
+            if len(spans) > 1:
+                spans.sort()
+                merged = []
+                for lo, hi in spans:
+                    if merged and lo <= merged[-1][1]:
+                        if hi > merged[-1][1]:
+                            merged[-1] = (merged[-1][0], hi)
+                    else:
+                        merged.append((lo, hi))
+                spans = merged
             for lo, hi in spans:
-                if merged and lo <= merged[-1][1]:
-                    if hi > merged[-1][1]:
-                        merged[-1] = (merged[-1][0], hi)
-                else:
-                    merged.append((lo, hi))
-            for lo, hi in merged:
                 diff_weight[lo] -= weight
                 diff_weight[hi] += weight
                 diff_covered[lo] -= 1
@@ -437,11 +483,11 @@ class State:
         out = []
         running_weight = total_weight
         running_covered = len(weighted_advisories)
-        for idx in range(count):
-            running_weight += diff_weight[idx]
-            running_covered += diff_covered[idx]
+        for index in range(count):
+            running_weight += diff_weight[index]
+            running_covered += diff_covered[index]
             if running_covered > 0:
-                out.append((cand_keys[idx], candidates[idx][1], running_weight))
+                out.append((cand_keys[index], cand_texts[index], running_weight))
         return out
 
     @staticmethod
@@ -516,10 +562,21 @@ class State:
             options = []
             if dep_key not in chosen and dep_key not in existing_for_dep:
                 for vk, text in newer_for(dep_key):
-                    if requirement_holds(dep_key[0], text, introduced, fixed):
+                    if requirement_holds(dep_key[0], text, introduced, fixed) and \
+                            ctx.release_feasible(deployment_id, dep_key, vk):
                         options.append((dep_key, (vk, text)))
             if holder not in chosen and holder not in existing_for_dep:
+                dep_entry = moved.get(dep_key)
+                dep_text = dep_entry[1] if dep_entry is not None else None
                 for vk, text in newer_for(holder):
+                    if not ctx.release_feasible(deployment_id, holder, vk):
+                        continue
+                    record = self.releases.get(holder, {}).get(vk)
+                    if record is not None and any(
+                            req_dep == dep_key and not requirement_holds(
+                                dep_key[0], dep_text, r_intro, r_fixed)
+                            for req_dep, r_intro, r_fixed in record.get("_req_parsed", ())):
+                        continue
                     options.append((holder, (vk, text)))
             for pkg, target in options:
                 found = search({**chosen, pkg: target})
@@ -575,6 +632,16 @@ class State:
                         total -= dep["criticality"] * adv["severity"] * factor
             return total
 
+        gain_cache = {}
+
+        def cached_gain(dep_id, moved):
+            key = (dep_id, tuple(sorted(moved.items())))
+            cached = gain_cache.get(key)
+            if cached is None:
+                cached = gain(dep_id, moved)
+                gain_cache[key] = cached
+            return cached
+
         # ---- precompute candidate bundles per (deployment, package) ----------------
         actions = []
         empty_existing = {}
@@ -583,6 +650,9 @@ class State:
             open_exp = open_by_dep.get(dep_id)
             if not open_exp:
                 continue
+            running_signature = tuple(sorted(dep["packages"].items()))
+            req_sig = tuple((key, self._pkg_revision.get(key, 0))
+                            for key in sorted(dep["packages"]))
             by_package = {}
             for advisory_id, exposure in open_exp.items():
                 adv = view.advisories[advisory_id]
@@ -592,18 +662,39 @@ class State:
                 by_package.setdefault(pkg, []).append(
                     (adv, weights[(dep_id, advisory_id)]))
             for pkg, weighted_advisories in by_package.items():
-                closed = self._candidate_weights(dep, dep_id, pkg,
-                                                 weighted_advisories, day)
+                weights_key = (dep_id, running_signature,
+                               self._pkg_revision.get(pkg, 0), pkg,
+                               tuple(sorted((adv["advisory_id"], weight)
+                                            for adv, weight in weighted_advisories)))
+                closed = self._weights_cache.get(weights_key)
+                if closed is None:
+                    closed = self._candidate_weights(dep, dep_id, pkg,
+                                                     weighted_advisories, day)
+                    if closed is not None:
+                        if len(self._weights_cache) > 60000:
+                            self._weights_cache.clear()
+                        self._weights_cache[weights_key] = closed
                 if not closed:
                     continue
                 # highest closed weight first, ties newest version
-                candidates = sorted(closed, key=lambda row: (row[2], row[0]), reverse=True)
+                candidates = sorted(closed, key=itemgetter(2, 0), reverse=True)
                 bundle = None
                 target_text = None
                 for version_key, version_text, _weight in candidates:
-                    found = self._find_bundle(
-                        dep_id, {pkg: (version_key, version_text)}, empty_existing,
-                        set(), 0, 0, slots, ctx, newest_first=True, max_states=120)
+                    cache_key = (dep_id, running_signature, req_sig, pkg,
+                                 version_key, slots)
+                    if cache_key in self._bundle_cache:
+                        found = self._bundle_cache[cache_key]
+                    else:
+                        if not ctx.release_feasible(dep_id, pkg, version_key):
+                            self._bundle_cache[cache_key] = None
+                            continue
+                        found = self._find_bundle(
+                            dep_id, {pkg: (version_key, version_text)}, empty_existing,
+                            set(), 0, 0, slots, ctx, newest_first=True, max_states=120)
+                        if len(self._bundle_cache) > 60000:
+                            self._bundle_cache.clear()
+                        self._bundle_cache[cache_key] = found
                     if found is not None:
                         bundle = found
                         target_text = version_text
@@ -611,7 +702,7 @@ class State:
                 if bundle is None:
                     continue
                 moved_init = {p: text for p, (_vk, text) in bundle.items()}
-                est_gain = gain(dep_id, moved_init)
+                est_gain = cached_gain(dep_id, moved_init)
                 est_cost = 0
                 seen_groups = set()
                 for p, (vk, _text) in bundle.items():
@@ -668,6 +759,9 @@ class State:
                 additions[pkg] = (vk, text)
             if not additions:
                 return "skip"
+            extra, local_groups = added_cost_for(dep_id, additions)
+            if cost_cur + extra > slots:
+                return "skip"
             existing_texts = {pkg: rec["version"] for pkg, rec in existing.items()}
             moved_after = dict(existing_texts)
             moved_keys = {pkg: (rec["version_key"], rec["version"])
@@ -677,10 +771,7 @@ class State:
                 moved_keys[pkg] = (vk, text)
             if ctx.rule3_problem(dep_id, moved_keys) is not None:
                 return "skip"
-            extra, local_groups = added_cost_for(dep_id, additions)
-            if cost_cur + extra > slots:
-                return "pending"
-            delta_gain = gain(dep_id, moved_after) - gain(dep_id, existing_texts)
+            delta_gain = cached_gain(dep_id, moved_after) - cached_gain(dep_id, existing_texts)
             if (extra > 0 and delta_gain <= 0) or (extra == 0 and delta_gain < 0):
                 return "skip"
             book = plan_by_dep.setdefault(dep_id, {})
@@ -694,22 +785,8 @@ class State:
             cost_cur = plain_count + len(plan_groups)
             return "applied"
 
-        pending = []
         for action in actions:
-            result = attempt(action)
-            if result == "pending":
-                pending.append(action)
-        progressed = True
-        while progressed and pending:
-            progressed = False
-            still = []
-            for action in pending:
-                result = attempt(action)
-                if result == "applied":
-                    progressed = True
-                elif result == "pending":
-                    still.append(action)
-            pending = still
+            attempt(action)
 
         # ---- rule 4 completion when cost < slots -----------------------------------
         if cost_cur < slots:
@@ -909,6 +986,8 @@ class State:
                                      "requires": requires_public,
                                      "_req_parsed": requires_parsed}
                 self._version_cache.pop((ecosystem, package), None)
+                pkg_key = (ecosystem, package)
+                self._pkg_revision[pkg_key] = self._pkg_revision.get(pkg_key, 0) + 1
                 self.highest_day = max(self.highest_day, day)
 
             elif kind == "advisory":
@@ -1034,6 +1113,7 @@ class State:
                 self._register_idem(ev["idem"])
                 record["yanked"] = True
                 self._version_cache.pop(package_key, None)
+                self._pkg_revision[package_key] = self._pkg_revision.get(package_key, 0) + 1
                 self.highest_day = max(self.highest_day, checked["day"])
 
             elif kind == "freeze":

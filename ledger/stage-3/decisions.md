@@ -123,6 +123,39 @@ on world_3.make_quarter). No deviations from `ledger/stage-3/lead-rulings.md`.
 Query order, floor semantics, requires validation/echo, rule 3/4 semantics, via graphs,
 plan ordering, old-response replay, export formats and reset behavior follow the rulings.
 
+## Fix round 1 (W3-A, F3-01)
+
+- **F3-01 (BLOCKER, plan latency at full volume):** the precompute path called the
+  complete requirement-repair DFS for every eligible (deployment, package, target)
+  descriptor, and dead requirement branches (holder upgrades whose new release still
+  fails the same broken requirement, releases requiring a package the deployment does
+  not run) were explored up to the 120-state cap. Fixes are exact prunings/caching that
+  leave the plan selection, ordering and quarter loss unchanged:
+  * skip target versions whose release requires a package the deployment does not run;
+  * in requirement repair, skip holder upgrade releases whose requirements on the moved
+    required package do not hold (such an option can never satisfy the broken
+    requirement because the package is already moved/locked) and skip required/holder
+    releases that require non-running packages;
+  * check shared-slot budget before rule-3/gain work in the action-apply loop and drop
+    the provably useless retry of over-budget actions (shared-group cost only grows);
+  * cache empty-plan `_find_bundle` results across plan requests keyed by deployment,
+    running-package signature, per-package release/yank revision, package/version and
+    slots; cache candidate version lists per package/running-version/revision; cache
+    closed-weight candidate lists per deployment/running state/package/exposure weight
+    tuple and gain values per plan;
+  * fast-path `_candidate_weights` (bisect to the first newer version, skip yanked
+    releases without building intermediate tuple lists, avoid merging single spans) and
+    check the bundle cache before structural feasibility.
+  On the six required world_3 seed/profile quarters the fix reproduces the exact
+  9f84b16 losses (113,517,862 / 144,755,853 / 122,164,090 / 105,578,272 / 145,442,121 /
+  110,108,925), and all rules 3/4/via/as_of/import checks still pass. Full-volume
+  benchmarks (3000 releases, 600 advisories, 300 deployments x 30 packages, 180 plan
+  days): on the 54,000-exposure slots=1 volume, plan latency max 0.172 s (day-0 cold
+  0.172 s, 178 plans 16.0 s total), export 0.046 s, import 0.227 s, as_of summary
+  0.008 s, as_of deployments/exposures <=0.002 s; on the 9,000-exposure variants max
+  plan 0.141 s (slots=1) / 0.148 s (slots=18). In-process cold planner on the same
+  states 0.215 s (slots=1) / 0.241 s (slots=18) (target <= 0.4 s).
+
 ## What I did not do
 
 - No stage-4 features (amendments, withdrawals, late scans, accepted risk, failed
