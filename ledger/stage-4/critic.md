@@ -384,6 +384,57 @@ Reference starting-policy losses, default size (200 deployments, 8 teams, 60 pac
 Build losses and the single highest-value change will be added when the first stage-4
 handoff lands.
 
+## Build recheck on W4-A `03a35044e7475b465a1e89b62af6996c5c8331a4` (implementation `d2bd688`)
+
+- **Scope/delivery:** `stage-1` diff vs `81466f5`, `stage-2` vs `6c7a6be`, `stage-3` vs
+  `cb9a242` all empty. `stage-4/` changed from baseline: `service.py`, `validation.py`,
+  `store.py`, `state.py`, `Dockerfile`, `RUN.md`; dashboard HTML unchanged. Snapshot
+  taken at `seats/critic/snapshots/s4-03a3504/stage-4`.
+- **Static review (no blocker found):**
+  - Check order/routing: new routes added to `PERMISSIONS`/`IDEM_VALIDATORS`/path-id
+    prechecks; amendments validate ranges in advisory ecosystem; acceptances check
+    deployment 404 before `has_open_exposure` 409; scan stale uses
+    `max(scan_floor, highest_day - 14)`; other requests strict `day >= highest_day`;
+    summary/exposures validation order `limit -> after -> as_of -> known -> ecosystem ->
+    deployment 404`.
+  - Timelines: `_moment_live`/`_rebuild_live` mirror `world_4` moments `(day, seq)` and
+    same-day change replacement; late scans mark dirty and rebuild from filtered raw
+    scans/revisions/withdrawals; current packages/last_scan_day follow latest scan by
+    `(day, seq)` and highest scan day; scan 200 response projects current deployment
+    (ruling A4-02).
+  - `known`: `_known_cutoff` is the first non-refusal accepted event with request day >
+    known; prefix state filters scans/revisions/withdrawals/acceptances/settings by
+    `seq < cutoff` and `day <= read_day`; affected deployments rebuild, unaffected live
+    timelines are shared safely because future `day > read_day` moments are filtered;
+    exploit history is prefix-filtered by acceptance sequence; prefix caches cleared on
+    timeline events and cutoff-key changes cover settings/exploit/acceptance visibility.
+  - Planner: acceptance-filtered plan view excludes accepted pairs from ranking and
+    rule 4; profile thresholds include fix_by+1, exploited_day, acceptance from/until+1;
+    weights use plan-day severity/exploit/overdue/criticality; lazy upper-bound heap
+    still bounds score by max open weight over repair closure; caches keyed on
+    view revision/pkg revisions/accepted profile.
+  - Store: stage-4 format carries all events/floors; stage-1/2 set all three floors to
+    highest day; stage-3 sets scan/known floor to highest day; stored legacy idempotency
+    responses untouched. Candidate check pending on a stage-3 export that itself has a
+    non-zero `history_floor` (from a nested stage-2 import) vs ruling A4-01's "as_of floor
+    0 for a stage-3 document" — builder preserves payload `history_floor` (line in
+    `store.py` stage-3 branch); verify whether the ruling intends 0 in the nested case.
+- **Independent probes (`seats/critic/probe_stage4.py` on snapshot `s4-03a3504`): 0
+  fails.** Covers: missing-token 401 new routes, duplicate Idempotency-Key header 422,
+  heron/crane amendment bounds and malformed ranges, same-day amendments, future
+  withdrawal, amendment-then-withdrawal fields, withdrawn/stale/not_exposed refusal
+  caching and replay after day advance+withdrawal, team key scope across rotation, ops
+  separate caller scope, concurrent same-key acceptances, future-day acceptance, until==day,
+  expired accepted_until, plan with only accepted exposures empty, plan-before/after
+  same-day acceptance, plan day past/at acceptance until, late scan before publication,
+  late scan before withdrawal, via-changing late scan, late scan rebuilding amended-ranges
+  history, known cut by plan with later day0 late scan hidden/visible by known/current,
+  team summary known 403, real stage-3 export import old-shape replay/new fields, floors
+  and combined `max(floor 5, highest-14)` after advancing to day 30, stage-4 amendment +
+  acceptance after import.
+- Pending: nested legacy floor check; build metric on the eight quarters; dashboard
+  desktop/narrow regression; verifier 125-check suite + timing outcome.
+
 ## Next
 
 - Finish stage-4 reference losses (`metric_stage4.py`) on seeds 1-2 x four profiles;
