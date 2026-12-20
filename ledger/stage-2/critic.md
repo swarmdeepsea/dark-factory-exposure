@@ -360,3 +360,78 @@ on disk; I will reconcile when the verifier publishes its suite.
 10. Ecosystem field inclusion on all responses including default `"plain"`; stage-1 import
     old response exception; extra response fields allowed by fixtures.named but keep spec
     shapes.
+
+## Lead rulings + verifier coverage reconciliation (17:01Z)
+
+Lead stage-2 rulings are in `ledger/stage-2/lead-rulings.md` (commit `ed4d66b`): they resolve
+ambiguities 1, 2/3 (literal starting policy + rule-4 zero-cost), 4 (plan upgrade order:
+slot-group weight closed desc, deployment_id, ecosystem, package), 5 (yanks/freezes order),
+6 (stage-1 import old responses exact, stage-2 versioned format), 7 (dashboard states and
+refresh), 8 (version edges), 9 (freeze body), 10 (ecosystem always present).
+
+Verifier stage-2 suite is now on disk (`ledger/stage-2/verifier-checks/`: `checks_s2.py`,
+`checks_quarter_s2.py`, plus adapted stage-1 `checks_api/fleet/resilience.py`). It covers
+G2-01..G2-24, G2-26..G2-28 at API/browser-contract level, G2-30..G2-31, and a 28-day
+custom seeded quarter with starting-policy loss baseline. Still NOT exercised by shipped or
+verifier checks (critic focus):
+
+- **R2-01 [BLOCKER] Dashboard browser behaviour (G2-26..G2-29):** verifier
+  `s2_dashboard_http_surface` only fetches `/dashboard` and greps HTML/testids; it never
+  opens a browser to exercise token entry, error visibility/no-fleet, five summary values,
+  select filtering, refresh keeping token+filter, first-50 order, row package/version/due/
+  state precedence, ids with `.`/`:`/`-`/`_`, hiding before open, or narrow-width usability.
+  Shipped stage-2 sample only opens one ops happy path. Critic will run independent
+  Playwright desktop + narrow-width checks with screenshots.
+- **R2-02 [MAJOR] Quarter loss on `world_2.make_quarter` defaults/largest:** verifier's
+  quarter is a handcrafted 28-day 10-deployment 6-package quarter. Held scoring uses
+  `world_2.make_quarter(seed)` (default 200/8/60/400/90; ecosystems, spellings, yanks,
+  freezes, slots 18/6). Critic metric below covers seeds 1..5; will append build numbers.
+- **R2-03 [MINOR] Real stage-1 export vs fixture:** verifier imports a checked-in
+  `stage1_export.json` fixture; harness stage-2 upgrade path also exports from our live
+  frozen stage-1 service. Critic should verify a live stage-1 container export imports into
+  the stage-2 build and continues (already planned as part of upgrade probe).
+- **R2-04 [MINOR] Dynamic dashboard external requests:** verifier regex only checks
+  src/href/url(...) in HTML; a JS fetch to an external host would pass static grep. Critic
+  browser review should record all network requests and assert same-origin only.
+- **R2-05 [MINOR] Verifier policy checker zero-weight wording:** `policy_mismatches`
+  counts an upgrade as non-closing when closed weight is 0 (severity 0 open exposure). Lead
+  ruling 3 says never spend slots on upgrades that close no open exposure; a severity-0
+  exposure is still an open exposure that the upgrade closes and rule 4 requires it when
+  cost<slots. Verifier's fixed quarter severities are >= 20 so it does not trigger there;
+  flag if severity-0 policy probes are added.
+- **R2-06 [MINOR] Delivery/RUN.md/isolated no-egress:** still only harness final isolated
+  run + manual RUN.md check (same as stage 1).
+
+## Metric measurement — stage-2 quarter loss
+
+Tool: `/Users/safwaan/dark-factory/seats/critic/metric_stage2.py` (in-process reference
+service validated through `world_2.World` rule checks + `world_2.audit`; never product
+code). Quarters: `world_2.make_quarter(seed)` defaults (200 deployments, 8 teams, 60
+packages in four ecosystems, 400 advisories, 90 days; yanks/freezes/spellings/slots 18/6).
+
+Reference losses on identical seeds 1..5:
+
+| seed | §14 stage-2 starting policy (ruling 2) | newest closer only | slot-group greedy, oldest target | **slot-group greedy + newest closing target** |
+|---:|---:|---:|---:|---:|
+| 1 | 86,292,676 | 50,988,743 | 49,246,994 | 46,092,421 |
+| 2 | 33,545,621 | 18,885,446 | 16,785,617 | 15,293,024 |
+| 3 | 54,541,659 | 25,664,495 | 22,639,908 | 20,301,198 |
+| 4 | 59,667,185 | 20,056,963 | 18,128,420 | 16,867,838 |
+| 5 | 59,748,301 | 29,471,489 | 25,591,980 | 22,178,002 |
+| **total** | **293,795,442** | **145,067,136 (-50.62%)** | **132,392,919 (-54.94%)** | **120,732,483 (-58.91%)** |
+
+Single change most likely to improve quarter loss (shared-slot grouping + weights):
+make the planner choose the **newest released, non-yanked version that closes the
+exposure** (instead of the starting policy's oldest affordable version), grouped into
+shared slots: for each non-plain package one slot group `(ecosystem, package, target
+release)` with the target maximizing total open exposure weight closed across all
+eligible windowed non-frozen deployments (tie newest), including every eligible deployment
+in that group for the same one slot; each plain `(deployment, package)` is its own one-slot
+action. Rank actions by total closed weight descending, take while slots remain, include
+closable zero-weight actions while cost < slots (rule 4), emit upgrades in lead-ruling-4
+order (slot-group weight closed desc, then deployment_id, ecosystem, package asc). This
+obeys stage-1 rules 3/4 as modified (released/non-yanked/newer/windowed/non-frozen/one per
+deployment+package/cost<=slots) and both component changes contribute: newest target alone
+-50.62%, grouping alone -54.94%, combined -58.91% across seeds 1..5 (per-seed -46.6% to
+-71.7%). All four reference policies passed `world_2.World` rule checks and `world_2.audit`
+on every seed run. Build losses vs this baseline will be appended after handoff.
