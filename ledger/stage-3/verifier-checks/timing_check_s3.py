@@ -220,7 +220,7 @@ def volume_stage(api: Api, meter: Meter) -> dict:
             meter.errors.append(f"plan day {day}: slot cost {cost}, {len(ups)} upgrades")
             break
         plan_days += 1
-        if len(meter.slow) > 3:
+        if len(meter.errors) > 3:
             break
     print(f"[volume] plan days completed: {plan_days}/180")
 

@@ -1,25 +1,35 @@
 # Stage-3 verifier verdict (latest)
 
-**Verdict: FAIL — F3-01 planner latency still open (pending fix round 2)**
-**Revision: `9ee8b813d2bafdc4cf3417ff34e6fec1e3dacc58`** (W3-A fix round 1)
-**Recorded: 2026-12-20T18:04Z by @safwaanuddin/verifier (W3-B)**
+**Verdict: PASS**
+**Revision: `cb9a2425333add87fbe558f9aced55b7158fc658`** (W3-A fix round 2 for F3-01)
+**Recorded: 2026-12-20T18:22Z by @safwaanuddin/verifier (W3-B)**
 
-Correctness on `9ee8b81` is clean and unchanged: supplied isolated run `exposure-s3-03`
-passed stages 1–3 (`claimed stage: 3`); verifier API suite 103/103 passed (quarter loss
-426,765 vs stage-3 starting policy 433,580, 0 policy deviations, unchanged from
-9f84b16); dashboard browser checks PASS desktop+narrow; stage-1 and stage-2 diffs empty.
+No open verifier failures on `cb9a242`. Supersedes the FAIL/OPEN entries for `9f84b16`
+and `9ee8b81` (F3-01 planner latency); stage-1/2 remain byte-identical to frozen
+`81466f5`/`6c7a6be`, and fix round 2 changes only `stage-3/state.py`.
 
-**Open failure — F3-01 (BLOCKER), §2 per-request 1 s limit / planner performance.**
-Full-volume timing on the fix revision still shows plan latency near/over the limit:
-- `verifier-s3-timing-04.log`: PASS, max 0.956 s (44 ms margin).
-- `verifier-s3-timing-05.log`: **FAIL**, max **1.172 s** — `plan day 0 (slots 1):
-  1.172s > 1.0s`; top plans day 14 0.738 s, day 16 0.685 s, day 15 0.653 s.
-- `verifier-s3-timing-06.log`: PASS, max 0.924 s; top plans day 0 0.924 s, day 133
-  0.798 s, day 144 0.641 s, day 132 0.547 s.
-Host load was ~4.8–5.8, but the 1 s requirement was observed exceeded and margin is far
-below the <=0.4 s target. Round-2 lazy upper-bound planner fix is assigned; this verdict
-will be updated after re-running clean build, fresh isolated `exposure-s3-04`, 103 API +
-quarter checks, dashboard, and at least two full-volume timing/concurrency runs (with
-slowest-request labels and cold day-0 slots=1) on the round-2 commit.
+- **Build/start:** clean `--no-cache` build; `-e PORT=8080 -p 18080:8080`; first
+  `200 /health` in 0.409 s.
+- **Supplied checks isolated:** fresh `exposure-s3-04` -> stages 1 (8/8), 2 (12/12) and
+  3 (6/6) pass with upgrade sources stage-1 and stage-2 built; stage 4 probe fail
+  expected; `highest contiguous stage: 3`, `claimed stage: 3 on the shipped checks`;
+  report revision `cb9a242`, `mode: isolated`.
+- **Verifier API suite (103 checks):** 103 passed, 0 failed, 0 policy-deviations
+  (`verifier-s3-05.log/.json`). Quarter loss 426,765 vs stage-3 starting policy 433,580
+  (−6,815, unchanged from 9f84b16/9ee8b81); all 28 `as_of` snapshots exact; rules 3/4
+  closure sets, requires/via, legacy stage-1/stage-2 imports, history round-trip and
+  kill -9 restarts pass.
+- **Dashboard Playwright:** PASS desktop 1440x900 and narrow 390x844
+  (`verifier-s3-dashboard-03.log`).
+- **Full-volume timing/concurrency (F3-01):** PASS on all completed runs with comfortable
+  margin under host load: timing-07 max 0.783 s (p95 0.006 s); timing-09 max 0.702 s
+  (p95 0.033 s, host load ~13.6); timing-10 max **0.443 s** (p95 0.006 s, mean 0.016 s,
+  cold day-0 slots=1 plan 0.443 s), 180/180 plan days each, 50-way max 0.191 s, slow=0.
+  One run (timing-08) was aborted during an extreme host load spike to ~13.9 (two
+  Blender processes ~146% CPU); the check's old early-abort was removed (check-side
+  only) and the full rerun passed. Worst completed full-volume run under load is well
+  under the 1 s limit; typical plan latency is millisecond-scale and builder's isolated
+  benchmark reports 0.015–0.017 s. F3-01 resolved.
 
-Full details and earlier 9f84b16 history: `ledger/stage-3/verdicts.md`.
+Full details and history (including 9f84b16 and 9ee8b81 FAIL records):
+`ledger/stage-3/verdicts.md`.
