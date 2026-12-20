@@ -1,0 +1,296 @@
+# Stage-4 critic ledger (W4-C)
+
+Stage-4 baseline `8f41fb1` (copy of frozen stage-3 `cb9a242`); stages 1-3 frozen at
+`81466f5`, `6c7a6be`, `cb9a242`. Critic never edits product code.
+
+## Early gap list: stated stage-4 behaviours not exercised by shipped/verifier checks
+
+Written before the first stage-4 build handoff (2026-12-20), from a line-by-line read of
+`stage-4.md` plus stage-1/2/3 requirements, `world_4.py`, and the shipped checks:
+
+- Shipped stage-4 checks are only `test/stage_4/test_sample.py` (6 tests): one ranges
+  amendment; one withdrawal + flag-withdrawn; one late scan (allowed 14 / stale 15) with
+  as_of 5/6; one team acceptance (from/until, accepted_until, summary risk now/as_of 4);
+  one late flag `since`; and `test_a_small_quarter_with_revisions_adds_up` (seed 5,
+  24 deployments/3 teams/14 packages/50 advisories/28 days, default standard profile,
+  `World.play` + `audit(days="all")` incl. `known` snapshots and daily as_of/deployments).
+- At the time of writing the verifier has **no stage-4 checks**; stage-3 verifier checks
+  only exercise stages 1-3. So every item below needs a verifier check or an explicit
+  critic probe. (`world_4.make_quarter` profiles `shared`, `staggered`, `interrupted` and
+  any loss comparison are absent from shipped checks.)
+
+### Amendments and withdrawals
+
+- **G4-01 Amendment schema/validation:** missing both `ranges` and `severity`; ranges-only;
+  severity-only; extra fields; missing/wrong-type/negative/bool `day`; severity
+  bool/float/<0/>100; `ranges` empty/11 entries/missing `introduced`/`fixed`/extra key/
+  `introduced >= fixed`/bad versions per advisory ecosystem (plain/wren/heron/crane,
+  leading zeros, >64 chars, same-version spellings); all `422 validation_failed` with no
+  state change.
+- **G4-02 Amendment/withdrawal auth, validation order and stale rule:** 401 missing/unknown
+  token; 403 scanner/team/ops; unknown advisory path 404 before body; body 422 before missing
+  Idempotency-Key 422; duplicate/invalid key header; repeat key before `stale_time`/state;
+  amendment or withdrawal with day < highest accepted is `409 stale_time` (the 14-day
+  relaxation is scans only, even inside 14 days); `stale_time` before state checks.
+- **G4-03 Withdrawn conflicts and priority:** amending, withdrawing again, or flagging a
+  withdrawn advisory is `409 withdrawn`; withdrawn check vs `stale_time`, body errors,
+  key replay and exploited's `already_exploited`/`before_publication` (ambiguity A4-03);
+  withdrawal preserves `amended_day`, `exploited_day`, current `ranges`/`severity`; GET
+  still returns the record with `withdrawn_day`.
+- **G4-04 Withdrawal schema/response:** body takes `day` only (extra `ranges`/`severity` or
+  other fields 422); missing/bad day 422; response carries current fields and
+  `withdrawn_day`; future-day withdrawal and same-day order with amendments/scans/flags.
+- **G4-05 Amendment partial replacement semantics:** severity-only keeps ranges; ranges-only
+  keeps severity; ranges replace outright (not union); multiple amendments keep last values
+  and `amended_day` = day of last amendment; same-day amendments by acceptance order; extra
+  fields such as `likelihood`, `package`, `advisory_id` rejected; create/GET/amend/withdraw/
+  exploit responses always carry `amended_day` and `withdrawn_day` (null when unset); shipped
+  sample does not check create response or severity-only/ranges-only combinations.
+- **G4-06 Idempotency on new routes:** replay amendment/withdrawal with same key after day
+  advanced, after withdrawal, or after higher accepted day returns exact first status/body
+  (not `stale_time`/`withdrawn`); same key different body/path `409 idempotency_key_reuse`;
+  refusal caching (`stale_time`, `withdrawn`); caller-scoped across token rotation; early
+  auth/path/body/header failures not cached; 200 raises highest accepted day, refusals do
+  not.
+- **G4-07 Range amendment episode history:** amendment narrowing closes on its day;
+  expanding opens a new exposure with `opened_day` = amendment day; still-covered package
+  keeps the same record/`opened_day`; multiple close/reopen episodes; as_of before/on/after
+  each amendment; withdrawn advisory never reopens; amendment does not change version/via.
+- **G4-08 Mid-timeline replacements:** as_of on a day between two amendments sees the ranges
+  and severity in force then, not the latest; ranges replacement vs severity replacement
+  separately.
+
+### Exploits found late
+
+- **G4-09 `since` validation and errors:** integer 0..flag `day` inclusive; bool/float/
+  string/null/negative/>day 422; `since == day` valid; absent -> day; `since < published_day`
+  is `409 before_publication` (e.g. published day 3, since 2; since 0 when published >0);
+  `since == published_day` valid; extra fields 422; unknown advisory 404 before body;
+  withdrawn `409 withdrawn`; already flagged `409 already_exploited`; error priority between
+  these three and stale_time (A4-03); flag-without-since stage-1 behaviour preserved.
+- **G4-10 Late flag temporal effect:** response/GET `exploited_day = since`; highest accepted
+  day rises to the flag's request day, not `since`; on now-known as_of/current reads
+  `exploited` is false before `since` and true from `since` (even when flag accepted later),
+  risk x10 from `since`, `exploited_open` counts flagged open exposures; with `known` before
+  flag acceptance the flag is hidden; flag on advisory with no exposures still valid; response
+  carries new advisory fields; idempotency/refusal caching for before_publication etc.
+- **G4-11 Late flag plus known/acceptances/overdue:** historical day between `since` and flag
+  acceptance shows exploited true now but hidden under `known` before acceptance; risk uses
+  `exploited_day <= day read` alongside severity on day read and accepted weight 0.
+
+### Exposures over time
+
+- **G4-12 Same-day and intra-day moment order:** requests order by `(day, acceptance order)`;
+  same-day scan-then-amendment vs amendment-then-scan; same-day publication/amendment/scan;
+  two same-day scans accepted in different order; exposure opened and closed same day is not
+  listed at end-of-day; close/reopen same day yields the new episode; published same day as
+  flag/withdrawal.
+- **G4-13 Advisory at a moment:** covers nothing before publication (even for a late scan
+  dated earlier: opens at publication day); withdrawal closes at its moment; amendment applies
+  from its moment; late scan dated before withdrawal creates a historical episode open on
+  as_of days before withdrawal, closed on/after withdrawal day, absent now; late scan dated
+  after withdrawal creates nothing; late scan before/after amendment changing ranges.
+- **G4-14 Rule 5 dynamic `fix_by`:** `fix_by = opened_day + band(severity on day read)`, where
+  day read is highest accepted day or `as_of`; severity amendment changes fix_by retroactively
+  for already-open exposures (e.g. 50 -> 85 changes +90 to +7, and reverse); overdue flips
+  with day read and severity; boundaries 89/90, 69/70, 39/40; current vs as_of before/after
+  amendment; severity changes weight/risk on day read; shipped small quarter only partly
+  exercises; explicit probes needed.
+- **G4-15 Version and `via` over time:** exposure `version` and `via` are what held at day
+  read; late scan changing the held package or another package's requires changes `version`/
+  `via` on earlier as_of days; same-version lookups and cycles -> `via` []; scans with
+  unchanged packages; late scan changing top-levels while exposure remains open.
+- **G4-16 Late-scan timeline edge cases:** multiple out-of-order late scans of one
+  deployment; a late scan changes running only until the next later scan (even though
+  accepted later); late scan day greater than deployment's previous scan day but <= highest
+  accepted day (another deployment raised day) becomes the deployment's latest scan without
+  stale; late scan with identical packages; same-day scans by acceptance order; scan day
+  exactly highest-14 accepted and highest-15 stale (sample covers one instance only);
+  late scan day 0; stale/invalid/unknown-release scans change nothing; scan above highest
+  accepted day accepted and raises day.
+- **G4-17 Deployment reads after late scans:** current `GET /deployments/{id}` running =
+  last scan by `(day, acceptance order)`, `last_scan_day` = highest day among the
+  deployment's scans; late lower-day scan does not change current running if a later scan
+  exists; as_of deployment reads rewrite the covered days and last_scan_day; scan response
+  body for a late lower-day scan is unspecified (A4-02).
+- **G4-18 `accepted_until` always present:** every exposure row carries `accepted_until`
+  (`null` when no acceptance covers the read day) on current, as_of and known reads, all
+  filters/team scopes, export/import; shipped sample only reads one covered row.
+- **G4-19 Exploited/overdue historical fields:** `exploited` per day read and known prefix;
+  `overdue = day read > fix_by and not accepted on day read`; both recomputed for as_of and
+  known from the prefix.
+- **G4-20 Rebuild preserves current view:** accepting a late scan rewrites historical
+  episodes but current open set/running remains the end-of-timeline state; stored plans and
+  idempotent answers unchanged; replays unaffected.
+
+### Late scans and §3 rule
+
+- **G4-21 Only scans may be late:** release, advisory, exploited (with/without since),
+  amendment, withdrawal, acceptance, change, token, yank, freeze and plan with `day < highest
+  accepted` still `409 stale_time` even within 14 days; repeat key still recognised before
+  stale; refusals do not raise accepted day; plan for a stale day refused.
+
+### Reading what was known (`as_of` + `known`)
+
+- **G4-22 `known` validation/order:** `known` without `as_of` 422; non-int/blank/duplicate/
+  bool/float/negative/>highest/<as_of 422; `known == as_of` and `known == highest` valid;
+  order limit -> after -> as_of -> known -> ecosystem -> deployment 404 (known error before
+  ecosystem/deployment; as_of error before known); accepted on both `/exposures` and
+  `/summary`; team and ops; unknown query parameter/`known` on `/deployments/{id}` (A4-05).
+- **G4-23 Prefix boundary is acceptance order, not day filter:** as if only requests accepted
+  before the first accepted (200/201) request with `day > known`; includes same-day requests
+  and late scans accepted before that boundary; hides later amendments, withdrawals, flags,
+  acceptances and late scans (even with day <= known) accepted after it; refused requests do
+  not cut the prefix; any accepted request with day > known (including plan/token/release/
+  advisory/change/yank/freeze) cuts; `known == highest` with no later-day request includes
+  same-day/late requests accepted so far (A4-04); late scan dated day <= known accepted
+  before vs after next-day request.
+- **G4-24 Known view exactness:** day `as_of` as known at end of `known`: open set, version/
+  `via` at as_of from prefix, `exploited` per flag in prefix with `since <= as_of`,
+  `fix_by` using severity at end of `as_of` in prefix (not severity at `known` when
+  `known > as_of`, A4-09), criticality/windows/risk weights at as_of in prefix,
+  acceptances in prefix covering as_of (`accepted_until`, overdue false, weight 0),
+  summary `day = as_of`, counts and risk; events with day between as_of and known do not
+  change the as_of read; known==highest equals default current as_of when no later-day
+  request.
+- **G4-25 Known query composition:** ecosystem filter, deployment_id filter (own/foreign
+  404), limit/after pagination/has_more, team scoping, summary ops-only, empty results and
+  ordering preserved under known/as_of.
+
+### Accepted risk
+
+- **G4-26 Acceptance schema/auth/order:** team (own) and ops allowed; feed/scanner 403;
+  missing/unknown token 401; body missing/extra fields, wrong types, malformed deployment_id
+  or advisory_id 422; `until` < `day` 422; `day` stale 409; unknown deployment or foreign
+  deployment to team 404; unknown valid advisory id or withdrawn/closed/never-exposed
+  advisory `409 not_exposed` (not 404); body 422 before missing key; stale_time before
+  deployment 404/not_exposed; trailing-slash/unknown route 404.
+- **G4-27 Acceptance idempotency and repeats:** missing/invalid/duplicate Idempotency-Key
+  422; repeat same key/body/path replays original 201 or refusal (even after expiry/day
+  advances/state changes); same key different body/path 409 reuse; caller-scoped across
+  token rotation; concurrent same-key retries; multiple acceptances for same pair with
+  different keys allowed (201 each); 201 raises highest accepted day, refusals do not.
+- **G4-28 Acceptance timing/coverage:** response `from = day`, `until`; `until == day` valid;
+  no backdating (`from` field in body 422); covers day read iff `from <= day <= until`
+  inclusive; `accepted_until` = highest `until` among coverings, `null` when none/expired/
+  future; as_of before from not covered, at from/until covered, after until expired;
+  overlapping acceptances max until; acceptance on day > highest accepted allowed when
+  exposure open now, raises highest accepted day; acceptance accepted after known boundary
+  hidden; closed/reopened exposure of same pair within an existing acceptance's window is
+  accepted on covering days (pair+day, not exposure identity); acceptances independent per
+  advisory for two advisories on one package.
+- **G4-29 Accepted effects on reads/summary:** accepted on day read -> `overdue` false even
+  when day > fix_by and weight 0; open_exposures and exploited_open still count accepted
+  exposures; risk 0 contribution; after until expires overdue/weight resume; historical/as_of
+  and known recompute from acceptance coverage in prefix.
+- **G4-30 Plans with accepted risk:** open exposures accepted on plan day omitted from
+  ranking and from rule 4 (plan empty/uses fewer slots rather than closing accepted one);
+  non-accepted exposures still ranked/closed; acceptance expires before plan day -> counts;
+  acceptance covers plan day inclusive -> excluded; same-day acceptance-before-plan excludes,
+  plan-before-acceptance does not retroactively change stored plan; weights/fix_by/overdue
+  computed with severity/acceptance on plan day; rule 3 still holds; accepted exposure sharing
+  package with non-accepted one; plan day > highest accepted with acceptance until between.
+- **G4-31 Acceptance refusal/open-exposure check timing:** open exposure tested against the
+  current timeline (incl. late scans/amendments/withdrawals) after stale/key checks; unknown
+  advisory id valid format -> 409 not_exposed; A4-06.
+
+### Upgrades that fail
+
+- **G4-32 Failed-upgrade semantics via API:** plan response never changes running/exposures;
+  team failing an upgrade produces no scan and state stays as last reported; partial
+  failures produce a scan with only carried upgrades; service must not assume planned
+  upgrades happened, must accept subsequent same-day `already_planned`, and must re-plan
+  from reported running; `interrupted` profile and per-upgrade failures exist only in
+  `world_4.World` (no API surface), so verifier needs direct no-scan/partial-scan checks
+  and a stage-4 quarter using `interrupted`; shipped sample only runs one small standard
+  quarter.
+
+### Import/export, upgrades, persistence and regression
+
+- **G4-33 Stage-3 export import:** detection/204; restores teams/tokens/rotations, releases
+  + `requires`, advisories + exploit flags (no amendments/withdrawals), scans/
+  `last_scan_day`, yanks/freezes/changes, plans (`already_planned` for exported day),
+  highest accepted day, idempotency records; completed pre-export responses replay exactly
+  old shape/bytes (no `amended_day`/`withdrawn_day`/`accepted_until`); subsequent new
+  responses include stage-4 fields; quarter continues into amendments/withdrawals/
+  acceptances/late scans/known; tampered/wrong-version legacy doc 422 atomic.
+- **G4-34 Legacy floors:** after stage-3 import, scan dated before highest day the document
+  records -> `409 stale_time` even within 14 days; scans at/above floor allowed; known below
+  floor -> `422 validation_failed` checked after as_of; whether stage-1/2 imports also get
+  scan/known floors and whether as_of floor changes (A4-01); floors persist as days advance;
+  reset clears; floor preserved across stage-4 export/import and re-export.
+- **G4-35 Stage-4 export/import roundtrip, atomicity, durability:** roundtrip preserves all
+  new state (amendments, withdrawals, exploit `since`, late-scan timelines and acceptance
+  ordering, overlapping acceptances, plan exclusions, floors, known boundaries, new-route
+  idempotency); current/as_of/known reads identical after import; export concurrent with
+  amendment/withdrawal/acceptance/late-scan writes is self-consistent; kill -9 restart
+  after new event types/late-scan rebuild preserves state and idempotency; second crash;
+  reset clears amendments/withdrawals/acceptances/floors/known state; tampered stage-4 doc
+  (bad event types, impossible history, bad advisory/acceptance fields) 422 and unchanged.
+- **G4-36 Full-volume performance and concurrency:** 1 s per request at 300 deployments/
+  100 packages/3,000 releases/600 advisories/30 packages per deployment/180 days for
+  amendments/withdrawals/exploited/acceptances (incl. late scan rebuilds), `/exposures` and
+  `/summary` with as_of and known, plans with amendments/acceptances (stage-3 F3-01
+  regression), 50 concurrent reads/mixed writes/exports, concurrent same-key retries on new
+  routes, reset/import within 10 s; shipped checks only 28 days/24 deployments.
+- **G4-37 Regression/delivery:** stage-4 Dockerfile/RUN.md build/start, supplied isolated
+  harness stage-4 `claimed stage: 4`, stages 1-3 trees byte-identical, stage-1/2/3 supplied
+  tests, dashboard desktop 1440x900 and narrow 390x844 all contract states (new exposure
+  fields must not break UI), no page errors/external requests.
+
+### Metric / starting policy
+
+- **G4-38 Quarter loss and starting policy:** identical `world_4.make_quarter(seed,
+  profile=...)` quarters across `standard`, `shared`, `staggered`, `interrupted`; stage-4
+  reference starts from stage-3 policy with open exposures accepted on plan day removed
+  from list and rule 4; build must satisfy world rules and beat/not worse than starting
+  policy; shipped checks have only one small standard seed with no loss comparison; verifier
+  stage-3 quarter check is stage-3 only. Critic will build `metric_stage4.py` and report
+  per seed/profile plus totals and the single highest-value change.
+
+## Ambiguities / lead rulings requested (A4)
+
+- **A4-01 Legacy floors:** for stage-1, stage-2 and stage-3 imports, exact bounds for
+  `known`, `as_of`, and scans; whether stage-3 import sets an `as_of` floor at all; which
+  "highest day the document records" means (highest accepted day vs max day in any event/
+  stored response); whether scan floor applies to stage-1/2 documents; persistence across
+  re-export/reset.
+- **A4-02 Late-scan response body:** for a scan whose day is below the deployment's existing
+  highest scan day, does the 200 `deployment` show the submitted packages with
+  `last_scan_day = day`, or the deployment's current latest-scan packages and highest
+  `last_scan_day`? (Spec says last_scan_day = highest day among scans; world_4 only checks
+  200.)
+- **A4-03 Error priority:** on `POST /advisories/{id}/exploited`, priority among
+  `withdrawn`, `already_exploited`, `before_publication`, and whether a since < published_day
+  check is state after stale_time; on amendments/withdrawals `withdrawn` vs stale_time
+  (stage-1 order says stale_time first).
+- **A4-04 `known == highest accepted day`:** confirm prefix is "all requests accepted so far
+  before any request with day > known", so same-day requests and late scans accepted while
+  highest stays at known are included; and that any accepted 200/201 request with day > known
+  (even plan/token/yank/freeze with no exposure effect) sets the cut.
+- **A4-05 `known` on `/deployments/{id}`/unknown query params:** confirm ignored (current
+  baseline ignores unknown query params) or 422.
+- **A4-06 Acceptance open-exposure check moment:** when `day` > highest accepted, confirm the
+  open-exposure test is at the current end-of-timeline state before the acceptance (no
+  future events exist), and that 201 raises the highest day.
+- **A4-07 Reopened exposure under prior acceptance:** confirm pair+day coverage means a new
+  episode of the same deployment/advisory within an existing acceptance's until is accepted.
+- **A4-08 Plans and plan-day acceptance:** confirm acceptance covering plan day (from <=
+  plan day <= until) excludes it, expired before plan day counts, and rank weight/fix_by use
+  severity/exploit/criticality/overdue on plan day.
+- **A4-09 `known > as_of` severity:** confirm `fix_by` and weight on as_of use the advisory
+  severity at end of `as_of` in the prefix, not severity at end of `known`.
+- **A4-10 New advisory fields:** confirm `amended_day`/`withdrawn_day` appear in create,
+  amend, withdraw, exploited and GET responses and stage-4 export, while old stage-3 stored
+  idempotent responses keep their old shape.
+- **A4-11 Flag with `since` on already-exploited advisory:** confirm 409 already_exploited
+  leaves `exploited_day` unchanged (no move-earlier update).
+- **A4-12 Stage-3 import replay:** confirm only stored POST responses replay old shape;
+  new GET/list responses and new POSTs use stage-4 fields; re-export keeps stored old
+  responses untouched.
+
+## Next
+
+- Build `metric_stage4.py` (stage-4 reference starting policy + independent probes) while
+  builder works; measure identical seeded quarters for all four profiles once the first
+  stage-4 handoff lands, then review revisions and record tagged findings/verdicts here.
