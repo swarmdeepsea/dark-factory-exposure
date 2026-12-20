@@ -10,19 +10,23 @@ from store import Store, build_export_document, canonical_json, parse_export_doc
 from validation import (
     ApiError,
     is_str,
+    validate_acceptance,
     validate_advisory,
+    validate_amendment,
     validate_after,
     validate_as_of,
     validate_change,
     validate_ecosystem_query,
     validate_exploited,
     validate_freeze,
+    validate_known,
     validate_limit,
     validate_plan,
     validate_release,
     validate_reset,
     validate_scan,
     validate_tokens,
+    validate_withdrawal,
     validate_yank,
     validation_error,
 )
@@ -57,6 +61,9 @@ PERMISSIONS = {
     "releases": {"feed"},
     "advisories_create": {"feed"},
     "advisory_exploited": {"feed"},
+    "advisory_amend": {"feed"},
+    "advisory_withdraw": {"feed"},
+    "acceptances_create": {"ops", "team"},
     "advisory_get": {"ops"},
     "scan": {"scanner"},
     "change": {"ops"},
@@ -104,8 +111,14 @@ def match_route(method: str, path: str):
             return "yanks", {}
         if path == "/freezes":
             return "freezes", {}
+        if path == "/acceptances":
+            return "acceptances_create", {}
         if len(parts) == 3 and parts[0] == "advisories" and parts[2] == "exploited":
             return "advisory_exploited", {"advisory_id": parts[1]}
+        if len(parts) == 3 and parts[0] == "advisories" and parts[2] == "amendments":
+            return "advisory_amend", {"advisory_id": parts[1]}
+        if len(parts) == 3 and parts[0] == "advisories" and parts[2] == "withdrawal":
+            return "advisory_withdraw", {"advisory_id": parts[1]}
         if len(parts) == 3 and parts[0] == "deployments" and parts[2] == "scans":
             return "scan", {"deployment_id": parts[1]}
         if len(parts) == 3 and parts[0] == "deployments" and parts[2] == "changes":
@@ -194,7 +207,8 @@ class Service:
             raise ApiError(403, "forbidden", "caller may not make this request")
 
         # ids in the path (before body validation)
-        if route in ("advisory_get", "advisory_exploited"):
+        if route in ("advisory_get", "advisory_exploited", "advisory_amend",
+                     "advisory_withdraw"):
             if params["advisory_id"] not in state.advisories:
                 raise ApiError(404, "not_found", "unknown advisory")
         if route in ("deployment_get", "scan", "change"):
@@ -205,24 +219,33 @@ class Service:
         if route == "deployment_get":
             query = parse_qs(query_string, keep_blank_values=True)
             as_of = self._as_of(state, self._single_query(query, "as_of"))
-            view = state.view_at(as_of) if as_of is not None else None
             return 200, {"deployment": state.deployment_public(
-                params["deployment_id"], view)}, store.latest_seq
+                params["deployment_id"], as_of)}, store.latest_seq
         if route == "advisory_get":
             return 200, {"advisory": state.advisory_public(params["advisory_id"])}, \
                 store.latest_seq
         if route == "summary":
             query = parse_qs(query_string, keep_blank_values=True)
             as_of = self._as_of(state, self._single_query(query, "as_of"))
-            return 200, state.summary(as_of), store.latest_seq
+            known = self._known(state, as_of, self._single_query(query, "known"))
+            return 200, state.summary(as_of, known), store.latest_seq
         if route == "exposures_list":
             body = self._list_exposures(store, state, caller, query_string)
             return 200, body, store.latest_seq
 
-        if route not in IDEM_VALIDATORS:
+        if route not in IDEM_VALIDATORS and route not in (
+                "advisory_amend", "advisory_withdraw", "acceptances_create"):
             raise ApiError(404, "not_found", "unknown route")
         parsed = parse_json_body(raw_body)
-        validated = IDEM_VALIDATORS[route](parsed)
+        if route == "advisory_amend":
+            ecosystem = state.advisories[params["advisory_id"]]["ecosystem"]
+            validated = validate_amendment(parsed, ecosystem)
+        elif route == "advisory_withdraw":
+            validated = validate_withdrawal(parsed)
+        elif route == "acceptances_create":
+            validated = validate_acceptance(parsed)
+        else:
+            validated = IDEM_VALIDATORS[route](parsed)
 
         key_values = headers.get_all("Idempotency-Key")
         if not key_values or len(key_values) != 1:
@@ -242,7 +265,15 @@ class Service:
                            "idempotency key was used with a different request")
 
         day = validated["day"]
-        if day < state.highest_day:
+        if route == "scan":
+            minimum_day = state.scan_floor
+            recent = state.highest_day - 14
+            if recent > minimum_day:
+                minimum_day = recent
+            stale = day < minimum_day
+        else:
+            stale = day < state.highest_day
+        if stale:
             return self._refuse(store, state, caller, key, path, canonical, 409,
                                 "stale_time", "day is older than the highest accepted day")
 
@@ -292,23 +323,84 @@ class Service:
                 "likelihood": validated["likelihood"],
                 "published_day": day,
                 "exploited_day": None,
+                "amended_day": None,
+                "withdrawn_day": None,
             }
             response = {"advisory": public}
             event = {"t": "advisory", "advisory": public}
             return self._succeed(store, state, caller, key, path, canonical, 201,
                                  response, event)
 
+        if route == "advisory_amend":
+            advisory_id = params["advisory_id"]
+            adv = state.advisories[advisory_id]
+            if adv["withdrawn_day"] is not None:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "withdrawn", "advisory is withdrawn")
+            changes = {"amended_day": day}
+            if "ranges" in validated:
+                changes["ranges"] = validated["ranges"]
+            if "severity" in validated:
+                changes["severity"] = validated["severity"]
+            response = {"advisory": state.advisory_projection(advisory_id, changes)}
+            event = {"t": "amendment", "advisory_id": advisory_id, "day": day}
+            if "ranges" in validated:
+                event["ranges"] = validated["ranges"]
+            if "severity" in validated:
+                event["severity"] = validated["severity"]
+            return self._succeed(store, state, caller, key, path, canonical, 200,
+                                 response, event)
+
+        if route == "advisory_withdraw":
+            advisory_id = params["advisory_id"]
+            adv = state.advisories[advisory_id]
+            if adv["withdrawn_day"] is not None:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "withdrawn", "advisory is withdrawn")
+            response = {"advisory": state.advisory_projection(
+                advisory_id, {"withdrawn_day": day})}
+            event = {"t": "withdrawal", "advisory_id": advisory_id, "day": day}
+            return self._succeed(store, state, caller, key, path, canonical, 200,
+                                 response, event)
+
         if route == "advisory_exploited":
             advisory_id = params["advisory_id"]
             adv = state.advisories[advisory_id]
+            if adv["withdrawn_day"] is not None:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "withdrawn", "advisory is withdrawn")
             if adv["exploited_day"] is not None:
                 return self._refuse(store, state, caller, key, path, canonical, 409,
                                     "already_exploited", "advisory is already flagged")
-            public = state.advisory_public(advisory_id)
-            public["exploited_day"] = day
-            response = {"advisory": public}
-            event = {"t": "exploited", "advisory_id": advisory_id, "day": day}
+            effective = validated.get("since", day)
+            if effective < adv["published_day"]:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "before_publication",
+                                    "exploitation cannot predate publication")
+            response = {"advisory": state.advisory_projection(
+                advisory_id, {"exploited_day": effective})}
+            event = {"t": "exploited", "advisory_id": advisory_id, "day": day,
+                     "since": effective}
             return self._succeed(store, state, caller, key, path, canonical, 200,
+                                 response, event)
+
+        if route == "acceptances_create":
+            deployment_id = validated["deployment_id"]
+            advisory_id = validated["advisory_id"]
+            dep = state.deployments.get(deployment_id)
+            if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]):
+                return self._refuse(store, state, caller, key, path, canonical, 404,
+                                    "not_found", "unknown deployment")
+            if not state.has_open_exposure(deployment_id, advisory_id, day):
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "not_exposed", "deployment has no open exposure")
+            acceptance = {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                          "from": day, "until": validated["until"]}
+            response = {"acceptance": acceptance}
+            event = {"t": "acceptance", "acceptance": {
+                "deployment_id": deployment_id, "advisory_id": advisory_id,
+                "day": day, "until": validated["until"]}}
+            return self._succeed(store, state, caller, key, path, canonical, 201,
                                  response, event)
 
         if route == "scan":
@@ -320,15 +412,27 @@ class Service:
                                         "unknown_release",
                                         "a scanned package version has not been released")
             dep = state.deployments[deployment_id]
+            previous_last = dep["last_scan_day"]
+            latest_new = previous_last is None or day >= previous_last
+            if latest_new:
+                response_packages = validated["packages"]
+            else:
+                existing = state.scans.get(deployment_id, ())
+                latest = max(existing, key=lambda entry: (entry[0], entry[1])) \
+                    if existing else None
+                packages_dict = latest[2] if latest is not None else {}
+                response_packages = [
+                    {"ecosystem": ecosystem, "package": package,
+                     "version": packages_dict[(ecosystem, package)]}
+                    for ecosystem, package in sorted(packages_dict)]
+            last_scan_day = day if previous_last is None else max(previous_last, day)
             projected = {
                 "deployment_id": deployment_id,
                 "team_id": dep["team_id"],
                 "criticality": dep["criticality"],
                 "windows": list(dep["windows"]),
-                "packages": [{"ecosystem": item["ecosystem"], "package": item["package"],
-                              "version": item["version"]}
-                             for item in validated["packages"]],
-                "last_scan_day": day,
+                "packages": response_packages,
+                "last_scan_day": last_scan_day,
             }
             response = {"deployment": projected}
             event = {"t": "scan", "deployment_id": deployment_id, "day": day,
@@ -447,53 +551,54 @@ class Service:
             raise validation_error("as_of must be a day from 0 to the highest accepted day")
         return as_of
 
+    @staticmethod
+    def _known(state: State, as_of, raw):
+        if raw is None:
+            return None
+        known = validate_known(raw)
+        if as_of is None:
+            raise validation_error("known requires as_of")
+        if known < as_of or known > state.highest_day or known < state.known_floor:
+            raise validation_error("known must be a day from as_of to the highest accepted day")
+        return known
+
     def _list_exposures(self, store, state, caller, query_string) -> dict:
         query = parse_qs(query_string, keep_blank_values=True)
-        limit_raw = self._single_query(query, "limit")
-        after_raw = self._single_query(query, "after")
-        as_of_raw = self._single_query(query, "as_of")
-        ecosystem_raw = self._single_query(query, "ecosystem")
+        limit = validate_limit(self._single_query(query, "limit"))
+        after = validate_after(self._single_query(query, "after"))
+        as_of = self._as_of(state, self._single_query(query, "as_of"))
+        known = self._known(state, as_of, self._single_query(query, "known"))
+        ecosystem_filter = validate_ecosystem_query(
+            self._single_query(query, "ecosystem"))
         deployment_raw = self._single_query(query, "deployment_id")
-        limit = validate_limit(limit_raw)
-        after = validate_after(after_raw)
-        as_of = self._as_of(state, as_of_raw)
-        ecosystem_filter = validate_ecosystem_query(ecosystem_raw)
         kind = caller_kind(caller)
         team_id = caller[5:] if kind == "team" else None
         if deployment_raw is not None:
             dep = state.deployments.get(deployment_raw)
             if dep is None or (kind == "team" and dep["team_id"] != team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
-            dep_ids = [deployment_raw]
+            dep_ids = {deployment_raw}
         elif kind == "ops":
-            dep_ids = sorted(state.deployments)
+            dep_ids = set(state.deployments)
         else:
-            dep_ids = sorted(dep_id for dep_id, dep in state.deployments.items()
-                             if dep["team_id"] == team_id)
-        view = state.view_at(as_of) if as_of is not None else state._current_view()
+            dep_ids = {dep_id for dep_id, dep in state.deployments.items()
+                       if dep["team_id"] == team_id}
+        source, read_day = state.resolve_read(as_of, known)
         after_key = after if after is not None else None
         page = []
         has_more = False
-        for dep_id in dep_ids:
-            exposures = view.open_exposures.get(dep_id)
-            if not exposures:
+        for dep_id in sorted(dep_ids):
+            if after_key is not None and dep_id < after_key[0]:
                 continue
-            via_map = None
-            for advisory_id in sorted(exposures):
-                exposure = exposures[advisory_id]
-                if ecosystem_filter is not None and \
-                        exposure["ecosystem"] != ecosystem_filter:
+            for row in source.rows_for_dep_at(dep_id, read_day):
+                if ecosystem_filter is not None and row["ecosystem"] != ecosystem_filter:
                     continue
-                if after_key is not None and (dep_id, advisory_id) <= after_key:
+                if after_key is not None and (dep_id, row["advisory_id"]) <= after_key:
                     continue
                 if len(page) >= limit:
                     has_more = True
                     break
-                if via_map is None:
-                    via_map = state.tops_for(view, dep_id)
-                via = via_map.get((exposure["ecosystem"], exposure["package"]), [])
-                page.append(state.exposure_public(exposure, view=view,
-                                                  as_of=as_of, via=via))
+                page.append(state.public_exposure(row))
             if has_more:
                 break
         return {"exposures": page, "has_more": has_more}

@@ -272,8 +272,48 @@ def validate_advisory(body) -> dict:
 
 
 def validate_exploited(body) -> dict:
+    obj = require_object(body, {"day", "since"}, {"day"})
+    day = require_int(obj["day"], 0, None, "day")
+    out = {"day": day}
+    if "since" in obj:
+        out["since"] = require_int(obj["since"], 0, day, "since")
+    return out
+
+
+def validate_amendment(body, ecosystem: str) -> dict:
+    obj = require_object(body, {"day", "ranges", "severity"}, {"day"})
+    day = require_int(obj["day"], 0, None, "day")
+    out = {"day": day}
+    if "ranges" in obj:
+        ranges_in = obj["ranges"]
+        if not isinstance(ranges_in, list) or not (1 <= len(ranges_in) <= 10):
+            raise validation_error("ranges must hold 1 to 10 ranges")
+        out["ranges"] = [require_range(item, ecosystem, f"ranges[{i}]")
+                         for i, item in enumerate(ranges_in)]
+    if "severity" in obj:
+        out["severity"] = require_int(obj["severity"], 0, 100, "severity")
+    if "ranges" not in out and "severity" not in out:
+        raise validation_error("an amendment names ranges or severity")
+    return out
+
+
+def validate_withdrawal(body) -> dict:
     obj = require_object(body, {"day"}, {"day"})
     return {"day": require_int(obj["day"], 0, None, "day")}
+
+
+def validate_acceptance(body) -> dict:
+    obj = require_object(
+        body, {"deployment_id", "advisory_id", "until", "day"},
+        {"deployment_id", "advisory_id", "until", "day"})
+    deployment_id = require_str(obj["deployment_id"], "deployment_id", ID_RE)
+    advisory_id = require_str(obj["advisory_id"], "advisory_id", ID_RE)
+    day = require_int(obj["day"], 0, None, "day")
+    until = require_int(obj["until"], 0, None, "until")
+    if until < day:
+        raise validation_error("until must be at least day")
+    return {"deployment_id": deployment_id, "advisory_id": advisory_id,
+            "day": day, "until": until}
 
 
 def validate_scan(body) -> dict:
@@ -383,4 +423,13 @@ def validate_as_of(value):
         return None
     if not is_str(value) or not re.fullmatch(r"[0-9]+", value):
         raise validation_error("as_of must be a day from 0 to the highest accepted day")
+    return int(value)
+
+
+def validate_known(value):
+    """Parse a known query value; range/pair checks against state happen in the service."""
+    if value is None:
+        return None
+    if not is_str(value) or not re.fullmatch(r"[0-9]+", value):
+        raise validation_error("known must be a day from as_of to the highest accepted day")
     return int(value)

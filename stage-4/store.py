@@ -25,9 +25,11 @@ from validation import ApiError, is_int, validation_error
 FORMAT_STAGE1 = "exposure-stage-1-export"
 FORMAT_STAGE2 = "exposure-stage-2-export"
 FORMAT_STAGE3 = "exposure-stage-3-export"
+FORMAT_STAGE4 = "exposure-stage-4-export"
 STAGE1_VERSION = 1
 STAGE2_VERSION = 2
 STAGE3_VERSION = 3
+STAGE4_VERSION = 4
 ENCODING = "gzip+base64"
 
 
@@ -94,17 +96,48 @@ def _with_empty_requires(events: list[dict]) -> list[dict]:
     return out
 
 
+def _widen_stage4_events(events: list[dict]) -> list[dict]:
+    """Widen stage-1/2/3 events with stage-4 advisory revision fields and exploit since,
+    leaving stored idempotency responses untouched."""
+    out = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            raise ReplayError("legacy event must be an object")
+        kind = ev.get("t")
+        if kind == "advisory":
+            raw = ev.get("advisory")
+            if not isinstance(raw, dict):
+                raise ReplayError("legacy advisory event has wrong payload")
+            keys = set(raw.keys())
+            old = {"advisory_id", "ecosystem", "package", "ranges", "severity",
+                   "likelihood", "published_day", "exploited_day"}
+            new = old | {"amended_day", "withdrawn_day"}
+            if keys == old:
+                ev = {**ev, "advisory": {**raw, "amended_day": None,
+                                         "withdrawn_day": None}}
+            elif keys != new:
+                raise ReplayError("legacy advisory event has wrong fields")
+        elif kind == "exploited":
+            if set(ev.keys()) == {"t", "advisory_id", "day", "idem"}:
+                ev = {**ev, "since": ev["day"]}
+        out.append(ev)
+    return out
+
+
 def build_export_document(state: State) -> dict:
-    """Serialize an immutable stage-3 export document while the caller holds the state
-    lock. The compressed payload keeps large plans small and fast; returned values are
-    immutable strings safe to serialize after the lock is released."""
+    """Serialize an immutable stage-4 export document while the caller holds the state
+    lock. The compressed payload carries the full acceptance-ordered event log and
+    legacy/import floors; returned values are immutable strings safe to serialize
+    after the lock is released."""
     payload = {"events": _compact_events(state.events),
                "highest_day": state.highest_day,
-               "history_floor": state.history_floor}
+               "history_floor": state.history_floor,
+               "scan_floor": state.scan_floor,
+               "known_floor": state.known_floor}
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     compressed = gzip.compress(raw, compresslevel=1)
     digest = hashlib.sha256(compressed).hexdigest()
-    return {"format": FORMAT_STAGE3, "version": STAGE3_VERSION, "encoding": ENCODING,
+    return {"format": FORMAT_STAGE4, "version": STAGE4_VERSION, "encoding": ENCODING,
             "data": base64.b64encode(compressed).decode("ascii"), "sha256": digest}
 
 
@@ -144,12 +177,13 @@ def _decode_stage2_or_3(document: dict, version: int, allowed_keys: set[str],
 
 
 def parse_export_document(document) -> State:
-    """Validate an export document (stage-3 v3, stage-2 v2 or frozen stage-1 v1) and
-    rebuild its State. Raises ApiError(422) without touching live state on failure."""
+    """Validate an export document (stage-4 v4, stage-3 v3, stage-2 v2 or frozen
+    stage-1 v1) and rebuild its State. Raises ApiError(422) without touching live
+    state on failure."""
     if not isinstance(document, dict):
         raise validation_error("not an export document")
     fmt = document.get("format")
-    floor = 0
+    floors = (0, 0, 0)
     if fmt == FORMAT_STAGE1:
         if set(document.keys()) != {"format", "version", "payload", "sha256"}:
             raise validation_error("malformed export document")
@@ -168,20 +202,24 @@ def parse_export_document(document) -> State:
         if not hmac.compare_digest(digest, _envelope_hash(fmt, payload)):
             raise validation_error("export checksum mismatch")
         try:
-            events = _with_empty_requires(upgrade_legacy_events(payload["events"]))
+            events = _widen_stage4_events(_with_empty_requires(
+                upgrade_legacy_events(payload["events"])))
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
         floor = payload["highest_day"]
+        floors = (floor, floor, floor)
     elif fmt == FORMAT_STAGE2:
         payload = _decode_stage2_or_3(document, STAGE2_VERSION,
                                       {"events", "highest_day"}, {"events", "highest_day"})
         try:
-            events = _with_empty_requires(_expand_events(payload["events"]))
+            events = _widen_stage4_events(_with_empty_requires(
+                _expand_events(payload["events"])))
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
         floor = payload["highest_day"]
+        floors = (floor, floor, floor)
     elif fmt == FORMAT_STAGE3:
         payload = _decode_stage2_or_3(document, STAGE3_VERSION,
                                       {"events", "highest_day", "history_floor"},
@@ -190,16 +228,31 @@ def parse_export_document(document) -> State:
                 payload["history_floor"] > payload["highest_day"]:
             raise validation_error("malformed history_floor")
         try:
+            events = _widen_stage4_events(_expand_events(payload["events"]))
+            state = replay_events(events)
+        except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
+            raise validation_error(f"invalid export document: {exc}") from None
+        floors = (payload["history_floor"], payload["highest_day"], payload["highest_day"])
+    elif fmt == FORMAT_STAGE4:
+        payload = _decode_stage2_or_3(
+            document, STAGE4_VERSION,
+            {"events", "highest_day", "history_floor", "scan_floor", "known_floor"},
+            {"events", "highest_day", "history_floor", "scan_floor", "known_floor"})
+        for field in ("history_floor", "scan_floor", "known_floor"):
+            value = payload[field]
+            if not is_int(value) or value < 0 or value > payload["highest_day"]:
+                raise validation_error(f"malformed {field}")
+        try:
             events = _expand_events(payload["events"])
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
-        floor = payload["history_floor"]
+        floors = (payload["history_floor"], payload["scan_floor"], payload["known_floor"])
     else:
         raise validation_error("unsupported export document")
     if state.highest_day != payload["highest_day"]:
         raise validation_error("export highest_day does not match its events")
-    state.history_floor = floor
+    state.history_floor, state.scan_floor, state.known_floor = floors
     return state
 
 
