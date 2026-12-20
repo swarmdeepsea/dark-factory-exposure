@@ -437,8 +437,20 @@ handoff lands.
   ruling A4-01; snapshot `snapshots/s4-851a8d6`; probe suite rerun **0 fails**. The
   nested history-floor concern is resolved. All other findings above apply unchanged
   (diff is only `store.py` 3 lines + decisions).
-- Pending: build metric on the eight quarters; dashboard desktop/narrow regression;
-  verifier 125-check suite + timing outcome.
+- **Dashboard regression (`ui-s4-851a8d6/report.json`):** desktop 1440x900 and narrow
+  390x844 all contract states pass: pre-open hidden, invalid token error, team token
+  error hiding fleet, loaded summary day 20/open 120/overdue 60/exploited 36/risk 437385,
+  50 ordered rows across plain/wren/heron/crane, exploited/open/overdue states, ecosystem
+  filter wren and refresh preserves token/filter, failed refresh hides fleet and recovers,
+  empty filter note, no clipping/overflow, no external requests, no page errors, no
+  failed requests. Console shows expected API 401/403 during error flows plus the known
+  favicon 404 (same optional MINOR as stage 2). No stage-4 UI regressions.
+- **Verifier suite note:** `check_exposure_s4.py` run at `verifier-s4-01.log` showed 121
+  pass / 3 fail; verifier was mid-edit of `checks_s4.py` (uncommitted at 00:22) for those
+  checks; the failed check scripts reproduced check-side expectation/order issues, while
+  the critic probe passed all same behaviours on `s4-851a8d6`. Awaiting verifier's
+  committed fix and clean rerun; no build finding from those logs.
+- Pending: build metric on the eight quarters; verifier final suite + timing outcome.
 
 ## Next
 
