@@ -483,5 +483,78 @@ equal-weight ties — the build should follow ruling 7.
 - Validation: both candidate policies passed `world_1.World` rule checks and
   `world_1.audit` on every seed above (no rule break, no misreported exposure/summary).
 - Repetition: repeated run on seed 1 (small + default) returned identical loss; deterministic.
-- **Current build vs reference on identical repeated seeds:** pending the builder handoff;
-  will append measured numbers here and report to lead/builder.
+- **Current build vs reference on identical repeated seeds:** measured on committed
+  revision `b538548cd17c2615458933bd2350e6ee42337b92` (Docker image built from
+  `git archive b538548 stage-1`, run with `-e PORT` mapping, `world_1.Http` + `World` +
+  `audit`) on the same 10 `world_1.make_quarter(seed)` default quarters:
+
+| seed | §14 starting-policy loss | build loss (b538548) | difference | reduction |
+|---:|---:|---:|---:|---:|
+| 1 | 71,929,400 | 39,501,711 | 32,427,689 | 45.08% |
+| 2 | 71,666,129 | 34,399,880 | 37,266,249 | 52.00% |
+| 3 | 79,355,806 | 38,507,265 | 40,848,541 | 51.48% |
+| 4 | 65,829,032 | 34,773,406 | 31,055,626 | 47.18% |
+| 5 | 69,922,675 | 28,399,329 | 41,523,346 | 59.38% |
+| 6 | 60,184,221 | 27,055,807 | 33,128,414 | 55.05% |
+| 7 | 80,301,721 | 38,813,439 | 41,488,282 | 51.67% |
+| 8 | 59,820,337 | 31,507,799 | 28,312,538 | 47.33% |
+| 9 | 67,801,543 | 28,816,734 | 38,984,809 | 57.50% |
+| 10 | 64,951,745 | 35,323,128 | 29,628,617 | 45.62% |
+| **total** | **691,762,609** | **337,098,498** | **354,664,111** | **51.27%** |
+
+  Build loss equals my independent reference `group_newest`/lead-ruling-7 simulation
+  exactly on every one of the 10 seeds (cross-check of the planner). Held-score formula
+  `100*(start-loss)/start` gives 45.08, 52.00, 51.48, 47.18, 59.38, 55.05, 51.67, 47.33,
+  57.50, 45.62 -> mean 51.23/100 on these 10 sample quarters. Repeated deterministic
+  runs: reference start/group_newest repeated on seeds 1-2 gave identical losses; build
+  on seed 1 gave 39,501,711 in both the earlier run and the committed Docker run.
+  Build round-trip also passed `world_1.audit`; slowest request across 10 full quarters
+  0.121 s (limit 1 s), ~5,000 calls/quarter.
+
+  **Single highest-value change:** choose the highest-version released newer version that
+  closes the exposure (newest release) instead of §14's oldest outside-range version.
+  That one change alone measured -47.08% on seeds 1-10; lead ruling 7's combined
+  target+weight-closed pair ranking reaches -51.27% and is what build `b538548`
+  implements. No further metric change is required to match ruling 7; if we want to push
+  further later, the next lever is ranking pairs by weight closed x days until that
+  deployment's next maintenance window (window scarcity), not tested as a requirement.
+
+## Findings on revision b538548cd17c2615458933bd2350e6ee42337b92
+
+### F-01 [BLOCKER] `GET /_test/export` document race with concurrent writes (§1 all
+operations incl. concurrent requests, §13 state transfer)
+
+- **Repro:** `/Users/safwaan/dark-factory/seats/critic/probe_export_race.py` against the
+  committed snapshot extracted at
+  `/Users/safwaan/dark-factory/seats/critic/snapshots/s1-b538548/stage-1`:
+  8 concurrent `POST /releases` writer threads (unique keys) + 4 concurrent
+  `GET /_test/export` readers; recompute
+  `sha256(canonical({format,version,payload}))` and compare to `doc["sha256"]`.
+  Result: **8 of 128 exports mismatched** (earlier run 9 of 125). On a mismatch the
+  exported document is self-inconsistent: `POST /_test/import` of it returns
+  `422 validation_failed` ("export checksum mismatch") instead of restoring state.
+- **Cause:** `store.build_export_document(state)` returns `payload` holding a reference
+  to the live `state.events` list and computes the digest under `store.lock`; then
+  `app.Handler._dispatch` releases the lock and `_send` runs `json.dumps(payload)`
+  outside the lock. Any event appended by a concurrent request between digest and
+  serialization lands in the serialized `payload.events` but not in `sha256`.
+- **Fix:** snapshot/serialize the export document while holding `store.lock` (e.g.
+  return a pre-serialized bytes/str built under the lock, or deep-copy `state.events`
+  and `highest_day` in `build_export_document`), then send the immutable payload.
+- **Gap:** shipped checks never export; verifier checks export only sequentially with
+  no concurrent mutation, so they miss this.
+
+### F-02 [MINOR] Trailing-slash paths are normalized and accepted (§4 unknown paths /
+lead ruling 8)
+
+- `app.py` strips trailing `/` from every path before routing, so `GET /summary/` (and
+  `/exposures/`, `/deployments/d1/`, etc.) returns 200/200-equivalent instead of
+  `404 not_found`. Repro in `/Users/safwaan/dark-factory/seats/critic/probe_edges_s1.py`
+  (`trailing_summary: 200`). Spec/lead ruling do not say trailing slashes are valid
+  aliases for unknown paths. Recommend removing the `rstrip("/")` normalization or
+  obtaining an explicit lead ruling that trailing slash is tolerated.
+- Non-issues verified in the same probe on b538548: `/health` with bogus Authorization
+  -> 200; severity-0 (weight-0) closable exposure with slots=1 -> plan includes the
+  upgrade (rule 4 holds); empty reset lists -> 204 and zero summary; token string from
+  before a reset reusable after reset (ruling 2); tampered export -> 422 checksum
+  mismatch; valid export -> import 204.
