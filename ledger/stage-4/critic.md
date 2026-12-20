@@ -378,7 +378,8 @@ Reference starting-policy losses, default size (200 deployments, 8 teams, 60 pac
 | seed | standard | shared | staggered | interrupted | total |
 |---|---|---|---|---|---|
 | 1 | 264,684,883 | 357,566,545 | 341,455,425 | 377,832,213 | 1,341,539,066 |
-| 2 | pending | pending | pending | pending | pending |
+| 2 | 188,147,019 | 321,877,347 | 299,740,873 | 346,668,346 | 1,156,433,585 |
+| total | 452,831,902 | 679,443,892 | 641,196,298 | 724,500,559 | 2,497,972,651 |
 
 Build losses and the single highest-value change will be added when the first stage-4
 handoff lands.
