@@ -458,6 +458,25 @@ byte-identical to the measured snapshot; only Dockerfile comment/RUN.md differ):
   stop once a feasible best action is found/lower bounds cannot win), cache
   `_find_bundle`/rule3 checks across actions/versions, and tighten the DFS state budget
   or pre-check structurally impossible target/requirement combinations.
-- **Status:** OPEN on `9f84b16` — verdict is **OPEN with F3-01 [BLOCKER]** until a fix
-  revision brings every volume plan request under 1 s. All other reviewed behaviour
-  passed (independent probes, 103/103 verifier API checks, dashboard, metrics).
+- **Rerun note:** verifier `verifier-s3-timing-02.log` (clean rerun) passed: 180 plan
+  days completed, volume requests=4095 max=0.781 s p95=0.004 s slow=0; concurrency max
+  0.063 s; TIMING CHECK S3: PASS. The 1.876 s spike in timing-01 was not cleanly
+  reproduced, but the 0.781 s idle max leaves little margin against the 1 s limit at
+  full volume; lead logged fix round 1 and builder is optimizing `compute_plan`.
+- **Status:** OPEN on `9f84b16` — verdict **OPEN with F3-01 [BLOCKER]** until the fix
+  revision adds comfortable latency margin and verifier timing passes. All other
+  reviewed behaviour passed (independent probes, 103/103 verifier API checks,
+  dashboard, metrics).
+
+### Dashboard regression review on committed `9f84b16`
+
+Re-ran `seats/critic/review_dashboard_s2.py` on the committed stage-3 snapshot at desktop
+1440x900 and narrow 390x844 (screenshots/report:
+`/Users/safwaan/dark-factory/seats/critic/ui-s3-9f84b16/`): all stage-2 dashboard
+behaviour still passes with stage-3 `via` added to `/exposures` — pre-open hidden fleet,
+invalid/team token error hiding fleet, ops summary integers, first-50 ordered rows with
+exact package/version/due/state, five ecosystem option values/filters, refresh retaining
+token+filter and reflecting server changes, failed refresh hiding fleet/recovery, empty
+fleet state, same-origin only, zero page errors, no overflow/clipping at 1440/390.
+Prior optional MINOR polish notes U2-01..U2-03 still apply unchanged (no stage-3
+dashboard changes were required by the spec).
