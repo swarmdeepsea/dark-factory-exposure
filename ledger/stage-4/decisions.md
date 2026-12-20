@@ -139,11 +139,12 @@ continues, `world_4.py`, `fixtures.py`, `held.py`, `conftest.py`,
 - Stage-4 import accepts v4, stage-3 v3, stage-2 v2 and frozen stage-1 v1. Legacy
   documents widen advisory events with `amended_day: null, withdrawn_day: null` and
   exploit events with `since = day` (idempotency responses untouched), and map old
-  releases/scans/plans as before. Stage-3 documents preserve their `history_floor` as
-  the as-of floor and set both `scan_floor` and `known_floor` to the document's
-  highest day; stage-1/2 documents set all three floors to their highest day. Floors
-  persist as days advance, are carried by stage-4 export/import, and are cleared by
-  reset. Tampered/corrupt docs fail with 422 atomically before installing state.
+  releases/scans/plans as before. Per lead ruling A4-01, stage-3 documents restore
+  full history (as-of floor 0) and set both `scan_floor` and `known_floor` to the
+  document's highest accepted day; stage-1/2 documents set all three floors to their
+  highest day. Stage-4 self export/import preserves floors; native/reset floors are
+  0. Floors persist as days advance and are cleared by reset. Tampered/corrupt docs
+  fail with 422 atomically before installing state.
 - Replay validation covers stage-4 state errors (withdrawn revision, duplicate
   exploit/withdrawal, invalid `since`, acceptance without an open exposure, canonical
   fields), while preserving completed old-shape responses verbatim.

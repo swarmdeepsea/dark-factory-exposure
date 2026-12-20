@@ -232,7 +232,9 @@ def parse_export_document(document) -> State:
             state = replay_events(events)
         except (ReplayError, ApiError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise validation_error(f"invalid export document: {exc}") from None
-        floors = (payload["history_floor"], payload["highest_day"], payload["highest_day"])
+        # Lead ruling A4-01: a stage-3 document restores full history (as-of floor 0)
+        # and sets both the scan floor and known floor to its highest accepted day.
+        floors = (0, payload["highest_day"], payload["highest_day"])
     elif fmt == FORMAT_STAGE4:
         payload = _decode_stage2_or_3(
             document, STAGE4_VERSION,
