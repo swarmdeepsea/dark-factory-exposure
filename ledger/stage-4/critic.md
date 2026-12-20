@@ -363,6 +363,26 @@ them, and verifier should add any it can before handoff:
   `world_4.make_quarter` seeds 1-2 x standard/shared/staggered/interrupted and will report
   reference vs build losses and the single highest-value change.
 
+## Metric: stage-4 reference starting policy (`metric_stage4.py`)
+
+Reference service `RefService4` in `seats/critic/metric_stage4.py` implements the stage-4
+starting policy from the lead rulings (stage-3 starting policy with open exposures accepted
+on the plan day removed from ranking and rule 4; weights/fix_by/severity/criticality/
+exploited evaluated on plan day). It reproduces `world_4.World` current and `as_of` views
+on small quarters (world_3.audit all days, including late scans/amendments/withdrawals)
+and plays `world_4.make_quarter(seed, profile)` with all world rule checks active.
+
+Reference starting-policy losses, default size (200 deployments, 8 teams, 60 packages,
+400 advisories, 90 days), identical seeded quarters:
+
+| seed | standard | shared | staggered | interrupted | total |
+|---|---|---|---|---|---|
+| 1 | 264,684,883 | 357,566,545 | 341,455,425 | 377,832,213 | 1,341,539,066 |
+| 2 | pending | pending | pending | pending | pending |
+
+Build losses and the single highest-value change will be added when the first stage-4
+handoff lands.
+
 ## Next
 
 - Finish stage-4 reference losses (`metric_stage4.py`) on seeds 1-2 x four profiles;
