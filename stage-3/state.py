@@ -7,6 +7,7 @@ as-of reads of exposures, summaries and deployments.
 from __future__ import annotations
 
 import functools
+import heapq
 from bisect import bisect_left, bisect_right
 from operator import itemgetter
 
@@ -84,7 +85,8 @@ class View:
 class PlanContext:
     """Per-plan cached deployment requirement/release information for fast searches."""
 
-    __slots__ = ("state", "view", "dep_cache", "newer_cache", "feasible_cache")
+    __slots__ = ("state", "view", "dep_cache", "newer_cache", "feasible_cache",
+                 "reverse_cache", "forward_cache")
 
     def __init__(self, state, view):
         self.state = state
@@ -92,6 +94,8 @@ class PlanContext:
         self.dep_cache = {}
         self.newer_cache = {}
         self.feasible_cache = {}
+        self.reverse_cache = {}
+        self.forward_cache = {}
 
     def dep_info(self, deployment_id: str):
         cached = self.dep_cache.get(deployment_id)
@@ -143,6 +147,50 @@ class PlanContext:
             self.newer_cache[cache_key] = cached
         return cached
 
+    def reverse_map(self, deployment_id: str):
+        cached = self.reverse_cache.get(deployment_id)
+        if cached is not None:
+            return cached
+        running, _reverse = self.dep_info(deployment_id)
+        rev = {}
+        for holder, (_text, version_key) in running.items():
+            record = self.state.releases.get(holder, {}).get(version_key)
+            if record is not None:
+                for dep_key, _introduced, _fixed in record.get("_req_parsed", ()):
+                    if dep_key in running:
+                        rev.setdefault(dep_key, []).append(holder)
+        self.reverse_cache[deployment_id] = rev
+        return rev
+
+    def forward_edges(self, deployment_id: str, package_key):
+        key = (deployment_id, package_key)
+        cached = self.forward_cache.get(key)
+        if cached is not None:
+            return cached
+        running, _reverse = self.dep_info(deployment_id)
+        base = running.get(package_key)
+        out = []
+        if base is not None:
+            seen = set()
+            for version_key, _text in self.newer_list(package_key, base[0]):
+                record = self.state.releases.get(package_key, {}).get(version_key)
+                if record is None:
+                    continue
+                for dep_key, introduced, fixed in record.get("_req_parsed", ()):
+                    if dep_key in seen:
+                        continue
+                    dep_base = running.get(dep_key)
+                    if dep_base is None:
+                        continue
+                    dep_key_v = dep_base[1]
+                    if ((introduced is not None and dep_key_v < introduced) or
+                            (fixed is not None and dep_key_v >= fixed)):
+                        seen.add(dep_key)
+                        out.append(dep_key)
+        cached = tuple(out)
+        self.forward_cache[key] = cached
+        return cached
+
     def rule3_problem(self, deployment_id: str, moved: dict):
         """moved: package key -> (version key, version text), including existing plan
         upgrades for the deployment plus proposed upgrades. Returns the first broken
@@ -156,18 +204,21 @@ class PlanContext:
                 continue
             for dep_key, introduced, fixed in record.get("_req_parsed", ()):
                 if dep_key in moved:
-                    dep_version = moved[dep_key][1]
+                    dep_key_v = moved[dep_key][0]
                 else:
                     base = running.get(dep_key)
-                    dep_version = base[0] if base is not None else None
-                if not requirement_holds(dep_key[0], dep_version, introduced, fixed):
+                    dep_key_v = base[1] if base is not None else None
+                if dep_key_v is None or \
+                        (introduced is not None and dep_key_v < introduced) or \
+                        (fixed is not None and dep_key_v >= fixed):
                     return pkg, dep_key, introduced, fixed
         # 2) requirements of unmoved running holders on a moved package
-        for dep_key, (_version_key, text) in moved.items():
+        for dep_key, (version_key, _text) in moved.items():
             for holder, introduced, fixed in reverse.get(dep_key, ()):
                 if holder in moved:
                     continue
-                if not requirement_holds(dep_key[0], text, introduced, fixed):
+                if ((introduced is not None and version_key < introduced) or
+                        (fixed is not None and version_key >= fixed)):
                     return holder, dep_key, introduced, fixed
         return None
 
@@ -201,6 +252,14 @@ class State:
         self._weights_cache: dict = {}
         self._candidate_version_cache: dict = {}
         self._pkg_revision: dict = {}
+        self._closure_cache: dict = {}
+        self._span_cache: dict = {}
+        self._view_revision: int = 0
+        self._plan_prep_cache: dict = {}
+        self._profile_rev: int = -1
+        self._profile_thresholds: list = []
+        self._adv_info_rev: int = -1
+        self._adv_info: dict = {}
 
     # ---- reset / init --------------------------------------------------------------
 
@@ -242,6 +301,14 @@ class State:
         self._weights_cache = {}
         self._candidate_version_cache = {}
         self._pkg_revision = {}
+        self._closure_cache = {}
+        self._span_cache = {}
+        self._plan_prep_cache = {}
+        self._profile_rev = -1
+        self._profile_thresholds = []
+        self._adv_info_rev = -1
+        self._adv_info = {}
+        self._view_revision += 1
         self.views = {0: View(self.deployments, self.open_exposures,
                               self.advisories, self.advisories_by_package)}
         self.view_days = [0]
@@ -457,24 +524,36 @@ class State:
         total_weight = 0
         for adv, weight in weighted_advisories:
             total_weight += weight
-            spans = []
-            for introduced, fixed in adv["_parsed"]:
-                lo = 0 if introduced is None else bisect_left(cand_keys, introduced)
-                hi = count if fixed is None else bisect_left(cand_keys, fixed)
-                if lo < hi:
-                    spans.append((lo, hi))
-            if not spans:
-                continue
-            if len(spans) > 1:
-                spans.sort()
-                merged = []
-                for lo, hi in spans:
-                    if merged and lo <= merged[-1][1]:
-                        if hi > merged[-1][1]:
-                            merged[-1] = (merged[-1][0], hi)
-                    else:
-                        merged.append((lo, hi))
-                spans = merged
+            span_key = (version_cache_key, adv["advisory_id"])
+            spans = self._span_cache.get(span_key)
+            if spans is None:
+                parsed = adv["_parsed"]
+                if len(parsed) == 1:
+                    introduced, fixed = parsed[0]
+                    lo = 0 if introduced is None else bisect_left(cand_keys, introduced)
+                    hi = count if fixed is None else bisect_left(cand_keys, fixed)
+                    spans = ((lo, hi),) if lo < hi else ()
+                else:
+                    found = []
+                    for introduced, fixed in parsed:
+                        lo = 0 if introduced is None else bisect_left(cand_keys, introduced)
+                        hi = count if fixed is None else bisect_left(cand_keys, fixed)
+                        if lo < hi:
+                            found.append((lo, hi))
+                    if len(found) > 1:
+                        found.sort()
+                        merged = []
+                        for lo, hi in found:
+                            if merged and lo <= merged[-1][1]:
+                                if hi > merged[-1][1]:
+                                    merged[-1] = (merged[-1][0], hi)
+                            else:
+                                merged.append((lo, hi))
+                        found = merged
+                    spans = tuple(found)
+                if len(self._span_cache) > 20000:
+                    self._span_cache.clear()
+                self._span_cache[span_key] = spans
             for lo, hi in spans:
                 diff_weight[lo] -= weight
                 diff_weight[hi] += weight
@@ -562,21 +641,28 @@ class State:
             options = []
             if dep_key not in chosen and dep_key not in existing_for_dep:
                 for vk, text in newer_for(dep_key):
-                    if requirement_holds(dep_key[0], text, introduced, fixed) and \
-                            ctx.release_feasible(deployment_id, dep_key, vk):
+                    if ((introduced is None or vk >= introduced) and
+                            (fixed is None or vk < fixed) and
+                            ctx.release_feasible(deployment_id, dep_key, vk)):
                         options.append((dep_key, (vk, text)))
             if holder not in chosen and holder not in existing_for_dep:
                 dep_entry = moved.get(dep_key)
-                dep_text = dep_entry[1] if dep_entry is not None else None
+                dep_vk = dep_entry[0] if dep_entry is not None else None
                 for vk, text in newer_for(holder):
                     if not ctx.release_feasible(deployment_id, holder, vk):
                         continue
                     record = self.releases.get(holder, {}).get(vk)
-                    if record is not None and any(
-                            req_dep == dep_key and not requirement_holds(
-                                dep_key[0], dep_text, r_intro, r_fixed)
-                            for req_dep, r_intro, r_fixed in record.get("_req_parsed", ())):
-                        continue
+                    if record is not None:
+                        bad = False
+                        for req_dep, r_intro, r_fixed in record.get("_req_parsed", ()):
+                            if req_dep == dep_key and (
+                                    dep_vk is None or
+                                    (r_intro is not None and dep_vk < r_intro) or
+                                    (r_fixed is not None and dep_vk >= r_fixed)):
+                                bad = True
+                                break
+                        if bad:
+                            continue
                     options.append((holder, (vk, text)))
             for pkg, target in options:
                 found = search({**chosen, pkg: target})
@@ -589,12 +675,14 @@ class State:
     def compute_plan(self, day: int, slots: int) -> list[dict]:
         """Stage-3 requirement-aware shared-slot greedy planner.
 
-        Precomputes rule-3-valid upgrade bundles per (deployment, package) using the
-        best closed-weight target version (tie newest) and requirement-repair search,
-        ranks them by closed weight per slot, applies them greedily with shared-slot
-        costing/revalidation, then completes rule 4 when cost < slots via the same
-        closure-set search.  Output is ordered by slot-group closed weight on the plan
-        day desc, then deployment_id, ecosystem, package (lead ruling 8)."""
+        Descriptors are evaluated lazily: each (deployment, package) gets a cheap
+        closed-weight upper bound over its requirement-repair closure, and exact
+        requirement bundles/gains are computed only while the remaining upper bounds
+        can still enter or improve the plan.  Bundles are tried in descending closed
+        weight (tie newest) and actions applied greedily with shared-slot costing /
+        revalidation; rule 4 completes when cost < slots.  Output is ordered by
+        slot-group closed weight on the plan day desc, then deployment_id, ecosystem,
+        package (lead ruling 8)."""
         if slots <= 0:
             return []
         view = self._current_view()
@@ -603,124 +691,279 @@ class State:
         if not eligible:
             return []
         open_by_dep = view.open_exposures
-        weights = {}
-        for dep_id in eligible:
-            for advisory_id, exposure in open_by_dep.get(dep_id, {}).items():
-                weights[(dep_id, advisory_id)] = self._exposure_weight(
-                    dep_id, exposure, day)
         ctx = PlanContext(self, view)
+        _missing = object()
 
-        def gain(dep_id, moved):
-            dep = view.deployments[dep_id]
-            running = dep["packages"]
-            open_exp = open_by_dep.get(dep_id, {})
-            total = 0
-            for pkg, version in moved.items():
-                if pkg not in running:
-                    continue
-                version_key = order_key(pkg[0], version)
-                for advisory_id in view.advisories_by_package.get(pkg, ()):
-                    adv = view.advisories[advisory_id]
-                    old = open_exp.get(advisory_id)
-                    old_holds = old is not None
-                    new_holds = inside_parsed(version_key, adv["_parsed"])
-                    if old_holds and not new_holds:
-                        total += weights.get((dep_id, advisory_id), 0)
-                    elif new_holds and not old_holds:
-                        exploited = adv["exploited_day"]
-                        factor = 10 if (exploited is not None and exploited <= day) else 1
-                        total -= dep["criticality"] * adv["severity"] * factor
-            return total
-
-        gain_cache = {}
-
-        def cached_gain(dep_id, moved):
-            key = (dep_id, tuple(sorted(moved.items())))
-            cached = gain_cache.get(key)
-            if cached is None:
-                cached = gain(dep_id, moved)
-                gain_cache[key] = cached
-            return cached
-
-        # ---- precompute candidate bundles per (deployment, package) ----------------
-        actions = []
-        empty_existing = {}
+        # ---- per-deployment weight/bundle preparation (one pass over exposures) ----
+        # All exposure weights are constant between consecutive late/exploit
+        # threshold days, so prepared per-deployment exposure views are shared
+        # across plan days with the same view revision and weight profile.
+        if self._profile_rev != self._view_revision:
+            thresholds = set()
+            for exposures in open_by_dep.values():
+                for exposure in exposures.values():
+                    thresholds.add(exposure["fix_by"] + 1)
+            for adv in view.advisories.values():
+                exploited = adv["exploited_day"]
+                if exploited is not None:
+                    thresholds.add(exploited)
+            self._profile_thresholds = sorted(thresholds)
+            self._profile_rev = self._view_revision
+        profile_key = bisect_right(self._profile_thresholds, day)
+        if self._adv_info_rev != self._view_revision:
+            adv_info = {}
+            for aid, adv in view.advisories.items():
+                adv_info[aid] = ((adv["ecosystem"], adv["package"]),
+                                 adv["severity"], adv["exploited_day"])
+            self._adv_info = adv_info
+            self._adv_info_rev = self._view_revision
+        adv_info = self._adv_info
+        prep_cache = self._plan_prep_cache
+        prepared = {}
         for dep_id in eligible:
             dep = view.deployments[dep_id]
             open_exp = open_by_dep.get(dep_id)
             if not open_exp:
                 continue
-            running_signature = tuple(sorted(dep["packages"].items()))
-            req_sig = tuple((key, self._pkg_revision.get(key, 0))
-                            for key in sorted(dep["packages"]))
-            by_package = {}
-            for advisory_id, exposure in open_exp.items():
+            cache_key = (self._view_revision, profile_key, dep_id)
+            base_prep = prep_cache.get(cache_key)
+            if base_prep is None:
+                crit = dep["criticality"]
+                dep_pkgs = dep["packages"]
+                pkg_total = {}
+                for advisory_id, exposure in open_exp.items():
+                    pkg, severity, exploited = adv_info[advisory_id]
+                    if pkg not in dep_pkgs:
+                        continue
+                    factor = 10 if (exploited is not None and exploited <= day) else 1
+                    if day > exposure["fix_by"]:
+                        factor *= 5
+                    pkg_total[pkg] = pkg_total.get(pkg, 0) + crit * severity * factor
+                base_prep = {
+                    "by_package": {},
+                    "pkg_total": pkg_total,
+                    "run_sig": tuple(sorted(dep_pkgs.items())),
+                }
+                if len(prep_cache) > 30000:
+                    prep_cache.clear()
+                prep_cache[cache_key] = base_prep
+            dep_pkgs = dep["packages"]
+            prepared[dep_id] = {
+                "by_package": base_prep["by_package"],
+                "pkg_total": base_prep["pkg_total"],
+                "run_sig": base_prep["run_sig"],
+                "req_sig": tuple((key, self._pkg_revision.get(key, 0))
+                                 for key in sorted(dep_pkgs)),
+            }
+
+        def weighted_for(dep_id: str, pkg):
+            prep = prepared[dep_id]
+            weighted = prep["by_package"].get(pkg)
+            if weighted is not None:
+                return weighted
+            dep = view.deployments[dep_id]
+            crit = dep["criticality"]
+            open_exp = open_by_dep.get(dep_id, {})
+            weighted = []
+            for advisory_id in view.advisories_by_package.get(pkg, ()):
+                exposure = open_exp.get(advisory_id)
+                if exposure is None:
+                    continue
                 adv = view.advisories[advisory_id]
-                pkg = (adv["ecosystem"], adv["package"])
-                if pkg not in dep["packages"]:
-                    continue
-                by_package.setdefault(pkg, []).append(
-                    (adv, weights[(dep_id, advisory_id)]))
-            for pkg, weighted_advisories in by_package.items():
-                weights_key = (dep_id, running_signature,
-                               self._pkg_revision.get(pkg, 0), pkg,
-                               tuple(sorted((adv["advisory_id"], weight)
-                                            for adv, weight in weighted_advisories)))
-                closed = self._weights_cache.get(weights_key)
-                if closed is None:
-                    closed = self._candidate_weights(dep, dep_id, pkg,
-                                                     weighted_advisories, day)
-                    if closed is not None:
-                        if len(self._weights_cache) > 60000:
-                            self._weights_cache.clear()
-                        self._weights_cache[weights_key] = closed
-                if not closed:
-                    continue
-                # highest closed weight first, ties newest version
-                candidates = sorted(closed, key=itemgetter(2, 0), reverse=True)
-                bundle = None
-                target_text = None
-                for version_key, version_text, _weight in candidates:
-                    cache_key = (dep_id, running_signature, req_sig, pkg,
-                                 version_key, slots)
-                    if cache_key in self._bundle_cache:
-                        found = self._bundle_cache[cache_key]
+                exploited = adv["exploited_day"]
+                factor = 10 if (exploited is not None and exploited <= day) else 1
+                if day > exposure["fix_by"]:
+                    factor *= 5
+                weighted.append((adv, crit * adv["severity"] * factor))
+            prep["by_package"][pkg] = weighted
+            return weighted
+
+        def closure_for(dep_id: str, pkg, running_sig, req_sig):
+            """Upper-bound package closure for bundles begun by moving `pkg`.
+
+            Any package moved by requirement repair is reachable from the initial
+            package through either (a) a requirement of a newer release that does
+            not hold on the running version (forward repair) or (b) a running
+            requirement of an unmoved holder on a moved package (reverse repair).
+            """
+            cache_key = (running_sig, req_sig, pkg)
+            cached = self._closure_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            reverse = ctx.reverse_map(dep_id)
+            seen = {pkg}
+            stack = [pkg]
+            result = []
+            while stack:
+                current = stack.pop()
+                result.append(current)
+                for dep_key in ctx.forward_edges(dep_id, current):
+                    if dep_key not in seen:
+                        seen.add(dep_key)
+                        stack.append(dep_key)
+                for holder in reverse.get(current, ()):
+                    if holder not in seen:
+                        seen.add(holder)
+                        stack.append(holder)
+            cached = tuple(result)
+            if len(self._closure_cache) > 20000:
+                self._closure_cache.clear()
+            self._closure_cache[cache_key] = cached
+            return cached
+
+        # ---- lazy action evaluation -------------------------------------------------
+        single_gain_cache = {}
+
+        def single_gain(dep_id: str, pkg, version_key) -> int:
+            key = (dep_id, pkg, version_key)
+            cached = single_gain_cache.get(key, _missing)
+            if cached is not _missing:
+                return cached
+            dep = view.deployments[dep_id]
+            if pkg not in dep["packages"]:
+                single_gain_cache[key] = 0
+                return 0
+            open_exp = open_by_dep.get(dep_id, {})
+            crit = dep["criticality"]
+            total = 0
+            for advisory_id in view.advisories_by_package.get(pkg, ()):
+                adv = view.advisories[advisory_id]
+                old = open_exp.get(advisory_id)
+                old_holds = old is not None
+                new_holds = False
+                for introduced, fixed in adv["_parsed"]:
+                    if (introduced is None or version_key >= introduced) and \
+                            (fixed is None or version_key < fixed):
+                        new_holds = True
+                        break
+                if old_holds:
+                    if not new_holds:
+                        exploited = adv["exploited_day"]
+                        factor = 10 if (exploited is not None and exploited <= day) else 1
+                        if day > old["fix_by"]:
+                            factor *= 5
+                        total += crit * adv["severity"] * factor
+                elif new_holds:
+                    exploited = adv["exploited_day"]
+                    factor = 10 if (exploited is not None and exploited <= day) else 1
+                    total -= crit * adv["severity"] * factor
+            single_gain_cache[key] = total
+            return total
+
+        def gain_keys(dep_id: str, moved_keys: dict) -> int:
+            total = 0
+            for pkg, (version_key, _text) in moved_keys.items():
+                total += single_gain(dep_id, pkg, version_key)
+            return total
+
+        empty_existing = {}
+
+        def evaluate(dep_id: str, pkg):
+            dep = view.deployments[dep_id]
+            prep = prepared[dep_id]
+            if pkg not in prep["pkg_total"]:
+                return None
+            weighted = weighted_for(dep_id, pkg)
+            if not weighted:
+                return None
+            weights_key = (pkg, dep["packages"].get(pkg),
+                           self._pkg_revision.get(pkg, 0),
+                           tuple(sorted((adv["advisory_id"], weight)
+                                        for adv, weight in weighted)))
+            closed = self._weights_cache.get(weights_key, _missing)
+            if closed is _missing:
+                closed = self._candidate_weights(dep, dep_id, pkg, weighted, day)
+                if closed is not None:
+                    if len(self._weights_cache) > 60000:
+                        self._weights_cache.clear()
+                    self._weights_cache[weights_key] = closed
+            if not closed:
+                return None
+            candidates = sorted(closed, key=itemgetter(2, 0), reverse=True)
+            bundle = None
+            target_text = None
+            running_sig = prep["run_sig"]
+            req_sig = prep["req_sig"]
+            for version_key, version_text, _weight in candidates:
+                cache_key = (running_sig, req_sig, pkg, version_key, slots)
+                found = self._bundle_cache.get(cache_key, _missing)
+                if found is _missing:
+                    if not ctx.release_feasible(dep_id, pkg, version_key):
+                        found = None
                     else:
-                        if not ctx.release_feasible(dep_id, pkg, version_key):
-                            self._bundle_cache[cache_key] = None
-                            continue
                         found = self._find_bundle(
                             dep_id, {pkg: (version_key, version_text)}, empty_existing,
                             set(), 0, 0, slots, ctx, newest_first=True, max_states=120)
-                        if len(self._bundle_cache) > 60000:
-                            self._bundle_cache.clear()
-                        self._bundle_cache[cache_key] = found
-                    if found is not None:
-                        bundle = found
-                        target_text = version_text
-                        break
-                if bundle is None:
-                    continue
-                moved_init = {p: text for p, (_vk, text) in bundle.items()}
-                est_gain = cached_gain(dep_id, moved_init)
-                est_cost = 0
-                seen_groups = set()
-                for p, (vk, _text) in bundle.items():
-                    if p[0] == "plain":
+                    if len(self._bundle_cache) > 60000:
+                        self._bundle_cache.clear()
+                    self._bundle_cache[cache_key] = found
+                if found is not None:
+                    bundle = found
+                    target_text = version_text
+                    break
+            if bundle is None:
+                return None
+            est_gain = gain_keys(dep_id, bundle)
+            est_cost = 0
+            seen_groups = set()
+            for p, (vk, _text) in bundle.items():
+                if p[0] == "plain":
+                    est_cost += 1
+                else:
+                    group = (p[0], p[1], vk)
+                    if group not in seen_groups:
+                        seen_groups.add(group)
                         est_cost += 1
-                    else:
-                        group = (p[0], p[1], vk)
-                        if group not in seen_groups:
-                            seen_groups.add(group)
-                            est_cost += 1
-                score = est_gain / max(1, est_cost)
-                actions.append({
-                    "dep_id": dep_id, "pkg": pkg, "bundle": bundle,
-                    "est_gain": est_gain, "est_cost": est_cost, "score": score,
-                    "target_text": target_text,
-                })
-        actions.sort(key=lambda a: (-a["score"], -a["est_gain"], a["dep_id"],
-                                    a["pkg"][0], a["pkg"][1], a["target_text"]))
+            score = est_gain / max(1, est_cost)
+            return {
+                "dep_id": dep_id, "pkg": pkg, "bundle": bundle,
+                "est_gain": est_gain, "est_cost": est_cost, "score": score,
+                "target_text": target_text,
+            }
+
+        desc_heap = []
+        for dep_id in eligible:
+            prep = prepared.get(dep_id)
+            if prep is None:
+                continue
+            pkg_total = prep["pkg_total"]
+            running_sig = prep["run_sig"]
+            req_sig = prep["req_sig"]
+            for pkg in prep["pkg_total"]:
+                # A bundle's precompute cost is its number of moved packages, and
+                # each moved package contributes at most its open weight Wq, so
+                # score = gain / cost <= max(Wq over the repair closure).
+                upper = 0
+                for member in closure_for(dep_id, pkg, running_sig, req_sig):
+                    member_weight = pkg_total.get(member, 0)
+                    if member_weight > upper:
+                        upper = member_weight
+                desc_heap.append((-upper, dep_id, pkg))
+        heapq.heapify(desc_heap)
+
+        action_heap = []
+        action_seq = 0
+
+        def lazy_next():
+            nonlocal action_seq
+            while True:
+                if action_heap:
+                    best_score = -action_heap[0][0][0]
+                    if not desc_heap or -desc_heap[0][0] < best_score:
+                        return heapq.heappop(action_heap)[2]
+                if desc_heap:
+                    _neg_upper, dep_id, pkg = heapq.heappop(desc_heap)
+                    action = evaluate(dep_id, pkg)
+                    if action is not None:
+                        action_seq += 1
+                        key = (-action["score"], -action["est_gain"],
+                               action["dep_id"], action["pkg"][0],
+                               action["pkg"][1], action["target_text"])
+                        heapq.heappush(action_heap, (key, action_seq, action))
+                    continue
+                if action_heap:
+                    return heapq.heappop(action_heap)[2]
+                return None
 
         # ---- apply actions greedily -------------------------------------------------
         plan_by_dep = {}
@@ -762,16 +1005,14 @@ class State:
             extra, local_groups = added_cost_for(dep_id, additions)
             if cost_cur + extra > slots:
                 return "skip"
-            existing_texts = {pkg: rec["version"] for pkg, rec in existing.items()}
-            moved_after = dict(existing_texts)
             moved_keys = {pkg: (rec["version_key"], rec["version"])
                           for pkg, rec in existing.items()}
+            existing_keys = dict(moved_keys)
             for pkg, (vk, text) in additions.items():
-                moved_after[pkg] = text
                 moved_keys[pkg] = (vk, text)
             if ctx.rule3_problem(dep_id, moved_keys) is not None:
                 return "skip"
-            delta_gain = cached_gain(dep_id, moved_after) - cached_gain(dep_id, existing_texts)
+            delta_gain = gain_keys(dep_id, moved_keys) - gain_keys(dep_id, existing_keys)
             if (extra > 0 and delta_gain <= 0) or (extra == 0 and delta_gain < 0):
                 return "skip"
             book = plan_by_dep.setdefault(dep_id, {})
@@ -785,18 +1026,47 @@ class State:
             cost_cur = plain_count + len(plan_groups)
             return "applied"
 
-        for action in actions:
+        pruned_for_full_budget = False
+        while True:
+            action = lazy_next()
+            if action is None:
+                break
             attempt(action)
+            if cost_cur >= slots:
+                if not plan_groups:
+                    # Any remaining action needs a new plain slot or non-plain group.
+                    break
+                if not pruned_for_full_budget:
+                    allowed_pkgs = {(eco, pkg) for eco, pkg, _vk in plan_groups}
+                    desc_heap[:] = [entry for entry in desc_heap
+                                    if entry[2] in allowed_pkgs]
+                    heapq.heapify(desc_heap)
+                    action_heap[:] = [entry for entry in action_heap
+                                      if entry[2]["pkg"] in allowed_pkgs]
+                    heapq.heapify(action_heap)
+                    pruned_for_full_budget = True
 
         # ---- rule 4 completion when cost < slots -----------------------------------
         if cost_cur < slots:
             ranked = []
             for dep_id in eligible:
-                for advisory_id, exposure in open_by_dep.get(dep_id, {}).items():
+                prep = prepared.get(dep_id)
+                if prep is None:
+                    continue
+                open_exp = open_by_dep.get(dep_id, {})
+                dep = view.deployments[dep_id]
+                crit = dep["criticality"]
+                for advisory_id, exposure in open_exp.items():
                     adv = view.advisories[advisory_id]
                     pkg = (adv["ecosystem"], adv["package"])
-                    ranked.append((-weights[(dep_id, advisory_id)], dep_id,
-                                   advisory_id, pkg))
+                    if pkg not in prep["pkg_total"]:
+                        continue
+                    exploited = adv["exploited_day"]
+                    factor = 10 if (exploited is not None and exploited <= day) else 1
+                    if day > exposure["fix_by"]:
+                        factor *= 5
+                    weight = crit * adv["severity"] * factor
+                    ranked.append((-weight, dep_id, advisory_id, pkg))
             ranked.sort()
             while cost_cur < slots:
                 added_any = False
@@ -857,16 +1127,12 @@ class State:
         shared_group_weights = {}
         rows = []
         for dep_id, book in plan_by_dep.items():
-            open_exp = open_by_dep.get(dep_id, {})
             for pkg, rec in book.items():
                 version_key = rec["version_key"]
                 closed_weight = 0
-                for advisory_id, exposure in open_exp.items():
-                    adv = view.advisories[advisory_id]
-                    if (adv["ecosystem"], adv["package"]) != pkg:
-                        continue
+                for adv, weight in weighted_for(dep_id, pkg):
                     if not inside_parsed(version_key, adv["_parsed"]):
-                        closed_weight += weights.get((dep_id, advisory_id), 0)
+                        closed_weight += weight
                 if pkg[0] == "plain":
                     group_weight = closed_weight
                     group_key = None
@@ -1216,6 +1482,8 @@ class State:
         self.events.append(ev)
         if kind != "refusal":
             self._summary_cache = None
+        if kind in ("advisory", "exploited", "scan", "change"):
+            self._view_revision += 1
 
     # ---- mutation primitives used by _apply ---------------------------------------
 

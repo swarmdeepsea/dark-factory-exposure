@@ -156,6 +156,75 @@ plan ordering, old-response replay, export formats and reset behavior follow the
   plan 0.141 s (slots=1) / 0.148 s (slots=18). In-process cold planner on the same
   states 0.215 s (slots=1) / 0.241 s (slots=18) (target <= 0.4 s).
 
+## Fix round 2 (W3-A, F3-01)
+
+- **F3-01 round 1 was still too slow at full volume** (verifier timing-05 max 1.172 s on
+  9ee8b81): the planner still evaluated candidate closed-weight arrays, requirement
+  bundles and gains for every eligible descriptor before applying anything.
+- **Lazy upper-bound-driven action evaluation (`state.py:compute_plan`)**: each
+  (deployment, package) descriptor gets a cheap potential bound computed from open
+  exposure weights only; exact bundles/gains are evaluated in descending upper-bound
+  order through a heap and stop as soon as the next bound cannot enter or improve the
+  chosen action (ties at the bound are evaluated, preserving the old exact sort key
+  `(-score, -est_gain, deployment, ecosystem, package, target)`). Because a bundle's
+  precompute cost is its number of moved packages and each moved package closes at
+  most its own open-exposure weight `Wq`, the valid score bound is
+  `max(Wq for q in repair_closure(pkg))`. The closure follows requirement-repair
+  moves: a newer release of A whose requirement fails on the running required package
+  (forward repair), and an unmoved running holder H whose release requires a moved
+  package (reverse repair); the bound is an upper bound on every bundle the complete
+  rule-3 search can return, and rule-4 completion still uses the complete search
+  unchanged.
+- **Hot paths removed**:
+  * Exposure preparation now computes only per-package total open weights in one
+    pass (no per-descriptor weight dict, no per-exposure package tuple creation) and
+    builds weighted advisory lists lazily only for evaluated packages; cached per
+    `(view revision, weight profile, deployment)` where the weight profile is the
+    interval between late (`fix_by + 1`) and exploit (`exploited_day`) threshold days
+    (weights are identical within a profile).
+  * Per-package advisory metadata is cached per view revision; `single_gain` uses
+    version keys directly (no version-string reparsing), and gains are summed per
+    moved package with a per-plan cache.
+  * Bundle cache key no longer includes deployment id: result depends only on
+    running-package signature, per-package release/yank revisions, package/version
+    and slots, so deployments with the same running state share bundles; closed
+    weights cache key is shared across deployments with the same package, running
+    version, revision and weight vector; candidate span indices are cached per
+    package/running/revision/advisory; rule-3 requirement checks compare parsed
+    version keys instead of re-parsing text; `_find_bundle` holder options use the
+    already-known moved version key.
+  * Once a plan fills its slot budget with no plain/non-plain shared groups, the
+    remaining actions are provably skipped and the lazy stream stops; if shared
+    groups exist at full budget, remaining descriptors/actions are pruned to packages
+    that have an existing plan group (only zero-extra-cost actions can apply).
+- **Verification (all on the round-2 working tree, before commit)**:
+  * Exact old/new plan equality (comparing full ordered upgrade lists against the
+    9ee8b81 planner) on the full-volume 54,000-exposure state for 11 day/slot cases
+    (days 0,1,2,7,14,30,90,117,179; slots 1,18,50), on a repair-heavy variant (1,056
+    release requirements changed to force multi-hop requirement repairs; 12 cases
+    including days 0,2,14,90,117,179 and slots 1,18,50), and on a reverse
+    holder-repair case (3 cases). No diffs.
+  * Six required world_3 seed/profile quarters reproduce the exact 9f84b16/9ee8b81
+    losses: 113,517,862 / 144,755,853 / 122,164,090 / 105,578,272 / 145,442,121 /
+    110,108,925 (slowest requests 0.036–0.046 s, total 11.6–15.0 s, faster than round
+    1's 0.055–0.111 s and 17.5–20.0 s).
+  * Direct stage-3 suite passes (`requires_and_via`, `rule3_rule4_plans`, `as_of`,
+    `stage2_import_and_export`, `restart_and_concurrency`).
+  * Full-volume HTTP benchmark (3000 releases, 600 advisories, 300 deployments x 30
+    packages = 54,000 exposures, 180 plan days; same `bench_stage3_54k.py` workload):
+    slots=1: plan day 0 0.015–0.017 s, 178 plans 1.6 s total, slowest 0.016 s;
+    slots=18: plan day 0 0.015 s, 178 plans 1.9 s, slowest 0.015 s (round 1 on this
+    host: plan day 0 0.172 s, 178 plans 16.0 s, slowest 0.167 s; verifier timing-05
+    round 1: day 0 1.172 s, day 14 0.738 s, max 1.172 s).
+  * Repair-heavy HTTP benchmark (same 54k volume, requirements forcing multi-hop
+    repairs): slots=1 day 0 0.027 s, 179 plans 2.9 s, mean 0.016 s, max 0.023 s;
+    slots=18 day 0 0.019 s, 179 plans 2.2 s, mean 0.0125 s, max 0.021 s. In-process
+    over all 180 days on the repair variant: slots=1 max 0.031 s, slots=18 max
+    0.033 s, slots=50 max 0.046 s; fresh-state cold day 0 max 0.035 s.
+  * Other full-volume timings (same run): export 0.017–0.021 s, import 0.104–0.126 s,
+    as_of summary 0.005–0.006 s, as_of exposures/deployment <=0.001 s, 50 in-flight
+    mixed requests max 0.141–0.167 s.
+
 ## What I did not do
 
 - No stage-4 features (amendments, withdrawals, late scans, accepted risk, failed
