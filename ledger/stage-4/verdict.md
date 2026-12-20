@@ -30,3 +30,23 @@ Dockerfile, RUN.md, service.py, state.py, store.py, validation.py.
   export/import all within limits with exact summary restored.
 
 Full details and check-side notes: `ledger/stage-4/verdicts.md`.
+
+## Lead freeze decision — 2026-12-20T18:58:00Z
+
+- **Frozen revision:** stage-4 tree `851a8d68e0fbcb409a390c344e294ee48140d070`
+  (byte-identical to `stage-4/` at this freeze commit; `git diff 851a8d6 HEAD -- stage-4`
+  is empty). `stage-1/`, `stage-2/` and `stage-3/` remain byte-identical to frozen
+  `81466f5`, `6c7a6be` and `cb9a242` (zero diff).
+- **Verifier:** PASS on `851a8d6`, recorded at `ee6d9df` (clean `--no-cache` build;
+  isolated fresh run `exposure-s4-03` -> stages 1 8/8, 2 12/12, 3 6/6, 4 6/6 pass,
+  highest contiguous 4, claimed stage 4; 124/124 API checks; dashboard Playwright
+  desktop+narrow PASS; full-volume timing/concurrency PASS max 0.499 s, 50-way max
+  0.039 s).
+- **Critic:** CLEAR on `851a8d6`, recorded at `0d4d189`: no open BLOCKER/MAJOR/MINOR;
+  independent probes 0 fails; `world_4` metric over seeds 1–2 × four profiles:
+  build total 1,382,798,454 vs starting-policy reference 2,497,972,651 (-44.64%,
+  lower on all eight quarters); dashboard desktop+narrow pass.
+- **Fix rounds used:** 0 review-triggered fix rounds; one builder self-audit correction
+  `851a8d6` (A4-01 stage-3 legacy import floors) before review verdicts.
+- **Decision:** Stage 4 is complete and frozen. All four stage folders are final;
+  `stage-1/`–`stage-4/` must not be modified further.
