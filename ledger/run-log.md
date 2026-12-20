@@ -9,6 +9,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 | stage-1 | 2026-12-20T16:39:00Z | 2026-12-20T16:56:10Z | 1 | stage-1 tree `81466f59ccf940cd6cf2467498b1b66a9f175a14` (fix round 1 on top of `b538548`); verifier PASS on 81466f5, isolated check `exposure-s1-03` claimed stage 1 (8/8, stage-2 probe fail, no overshoot), 69/69 own checks, timing/volume PASS; critic CLEAR on 81466f5, quarter loss -51.27% vs §14 baseline; frozen |
 | stage-2 | 2026-12-20T16:56:50Z | 2026-12-20T17:15:00Z | 0 | stage-2 tree `6c7a6bee7691123f9356029a7875d1dfd77e0df6`; verifier PASS on 6c7a6be, isolated check `exposure-s2-02` claimed stage 2 (stage 1 8/8, stage 2 12/12, stage 3 probe fail), 91/91 own checks, browser dashboard checks + timing/volume PASS; critic CLEAR on 6c7a6be, quarter loss -59.69% vs stage-2 starting policy; 3 optional MINOR polish notes recorded unfixed; frozen |
 | stage-3 | 2026-12-20T17:15:43Z | 2026-12-20T18:24:00Z | 2 | stage-3 tree `cb9a2425333add87fbe558f9aced55b7158fc658` (fix round 2 on top of `9ee8b81` / `9f84b16`); verifier PASS on cb9a242, isolated check `exposure-s3-04` claimed stage 3 (stages 1 8/8, 2 12/12, 3 6/6, stage 4 probe fail), 103/103 own checks, dashboard + timing/concurrency PASS; critic CLEAR on cb9a242, F3-01 fixed, six-quarter loss -55.58% vs starting policy; frozen |
+| stage-4 | 2026-12-20T18:24:23Z | — | 0 | stage-4 baseline copied from frozen stage-3 (`8f41fb1`); criteria committed; W4-A/W4-B/W4-C to be dispatched |
 
 ## Work-unit timing summary
 
