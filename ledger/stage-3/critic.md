@@ -268,3 +268,44 @@ on disk; I will reconcile when verifier checks land.
 10. as_of on deployment GET unknown query params / repeated as_of behavior; summary/exposures
     `as_of` bound after legacy floor and after reset; plans' deferred effect only via
     scanner scans.
+
+## Lead rulings + verifier coverage reconciliation (17:02Z)
+
+Lead stage-3 rulings are committed in `ledger/stage-3/lead-rulings.md` (`19c01e2`):
+1 starting policy exact walk/closures/tie-break (min cardinality, then lexicographically
+smallest sorted `(package, version-order)` tuple preferring oldest); 2 query validation
+order `limit`, `after`, `as_of`, `ecosystem`, then deployment ownership; 3 legacy `as_of`
+floor persists through later days, stored/restored by stage-3 exports, reset to 0;
+4 `requires` validation/echo; 5 rule-3 moved-holder/required semantics per deployment;
+6 rule-4 closure sets only when cost < slots; 7 `via` graph algorithm; 8 plan upgrade
+ordering (group weight closed desc incl. requirement companions, then deployment_id,
+ecosystem, package); 9 legacy import response/shape rules; 10 misc plan/as_of/reset/export
+history.
+
+Verifier stage-3 suite is on disk (`a6b71cf`): `checks_s3.py` (12 checks covering
+requires validation/echo, via graphs incl. cycles/missing required/same-version lookup,
+rule 3/4 spec example, joint+untouched requirements, shared slots/yanks/freezes, as_of
+history snapshots+filters, stage-2 import floor, stage-1 import floor+replay, export/
+import roundtrip with history/requires, restart requires/via/history, dashboard surface),
+`checks_quarter_s3.py` (28-day seeded 4-ecosystem quarter with requirements, yanks,
+freezes, tokens, deploys, as_of snapshots and starting-policy loss/policy/order checks),
+`timing_check_s3.py`, `dashboard_check_s3.py`, plus carried stage-1/2 checks.
+
+Still not exercised by shipped or on-disk verifier checks (critic focus):
+- **R3-01 [MAJOR] Quarter loss on `world_3.make_quarter` profiles:** verifier's quarter
+  is a 28-day custom 10-deployment/6-package quarter with a fixed two-requirement pattern.
+  Held scoring uses `world_3.make_quarter(seed, profile=standard|shared|staggered)` with
+  random same-ecosystem requirement graphs and bundle waves. Critic metric below covers
+  profiles on full 200-dep/90-day quarters; build numbers appended after handoff.
+- **R3-02 [MINOR] Stage-3 dashboard regression:** verifier carries dashboard_check_s3
+  (stage-2 contract); critic should re-run the desktop/narrow first-time-user review on
+  the stage-3 build because exposures now include `via` and releases require nothing new.
+- **R3-03 [MINOR] Closure-set minimality/search on larger requirement graphs:** verifier
+  closure-set checks use small package sets (exhaustive product enumeration). Critic's
+  metric runs build plans through `world_3.World` conflict/closing on full generated
+  profiles, exercising larger requirement graphs; also watch planner latency at volume.
+- **R3-04 [MINOR] Delivery/RUN.md/isolated no-egress:** harness final isolated run +
+  manual RUN.md check as before.
+- Note: lead ruling 8 plan-order weight for multi-upgrade closure sets attributes weight by
+  slot group including requirement-only companions; verifier policy check enforces it; our
+  reference planner does not need order for loss, but builder must order upgrades as ruled.
