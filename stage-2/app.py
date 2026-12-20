@@ -1,4 +1,4 @@
-"""Exposure stage-1 HTTP server.
+"""Exposure stage-2 HTTP server (API + self-contained operations dashboard).
 
 Uses only the Python standard library.  Listens on 0.0.0.0:$PORT, stores durable
 state under DATA_DIR (default ./data beside this file), and serializes requests
@@ -13,22 +13,21 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from service import Service, error_body
+from service import HtmlResponse, Service, error_body
 from store import Store
 from validation import ApiError
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "ExposureStage1/1.0"
+    server_version = "ExposureStage2/1.0"
     sys_version = ""
 
-    def log_message(self, *args):  # keep stdout/stderr quiet and fast
+    def log_message(self, *args):
         pass
 
     def __getattr__(self, name):
-        # Any HTTP method other than GET/POST still goes through routing and gets
-        # the JSON 404 envelope instead of BaseHTTPRequestHandler's HTML 501.
+        # Unknown HTTP methods still route and return the JSON 404 envelope.
         if name.startswith("do_"):
             method = name[3:]
             return lambda: self._dispatch(method)
@@ -46,10 +45,20 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if length == 0:
             return b""
-        data = self.rfile.read(length)
-        return data
+        return self.rfile.read(length)
 
     def _send(self, status: int, payload) -> None:
+        if isinstance(payload, HtmlResponse):
+            body = payload.text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         body = b"" if payload is None else json.dumps(
             payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         self.send_response(status)
@@ -94,18 +103,6 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # pylint: disable=invalid-name
         self._dispatch("POST")
 
-    def do_PUT(self):  # pylint: disable=invalid-name
-        self._dispatch("PUT")
-
-    def do_PATCH(self):  # pylint: disable=invalid-name
-        self._dispatch("PATCH")
-
-    def do_DELETE(self):  # pylint: disable=invalid-name
-        self._dispatch("DELETE")
-
-    def do_OPTIONS(self):  # pylint: disable=invalid-name
-        self._dispatch("OPTIONS")
-
     def do_HEAD(self):  # pylint: disable=invalid-name
         self.send_response(404)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -130,7 +127,7 @@ def main() -> None:
     data_dir = os.environ.get("DATA_DIR") or default_data
     store = Store(data_dir)
     server = Server(("0.0.0.0", port), Handler, store)
-    print(f"exposure stage-1 listening on 0.0.0.0:{port} (data: {data_dir})", flush=True)
+    print(f"exposure stage-2 listening on 0.0.0.0:{port} (data: {data_dir})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

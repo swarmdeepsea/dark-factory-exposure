@@ -1,15 +1,14 @@
-"""Validation helpers for the Exposure stage-1 HTTP API.
+"""Validation helpers for the Exposure stage-2 HTTP API.
 
-Every validator raises ApiError(422, "validation_failed", ...) on bad input.
-Bodies are plain JSON objects; unknown fields, missing fields, wrong types and
-out-of-range values are all validation failures (spec §4).
+Stage-1 validation plus ecosystems, per-ecosystem version grammars, yanks and
+freezes. Every validator raises ApiError(422, "validation_failed", ...) on bad input.
 """
 from __future__ import annotations
 
-import functools
 import re
 
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+from versions import ECOSYSTEM_SET, order_key
+
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -32,7 +31,6 @@ def validation_error(message: str) -> ApiError:
 
 
 def is_int(value) -> bool:
-    """True for JSON integers; booleans are not integers here."""
     return type(value) is int
 
 
@@ -40,24 +38,19 @@ def is_str(value) -> bool:
     return type(value) is str
 
 
-@functools.lru_cache(maxsize=None)
-def parse_version(text: str) -> tuple[int, int, int] | None:
-    """The numeric tuple for a valid version, else None. Only call with strings."""
-    if not is_str(text):
-        return None
-    found = VERSION_RE.fullmatch(text)
-    if not found:
-        return None
-    return tuple(int(part) for part in found.groups())
+def require_version(ecosystem: str, value, field: str = "version") -> str:
+    if not is_str(value):
+        raise validation_error(f"{field} must be a string")
+    try:
+        order_key(ecosystem, value)
+    except ValueError:
+        raise validation_error(f"{field} is not a valid {ecosystem} version") from None
+    return value
 
 
-def version_tuple(text) -> tuple[int, int, int]:
-    if not is_str(text):
-        raise validation_error("version must be a string")
-    parsed = parse_version(text)
-    if parsed is None:
-        raise validation_error(f"invalid version {text!r}")
-    return parsed
+def version_key(ecosystem: str, value) -> tuple:
+    require_version(ecosystem, value)
+    return order_key(ecosystem, value)
 
 
 def require_int(value, low: int | None, high: int | None, field: str) -> int:
@@ -96,6 +89,15 @@ def require_object(value, allowed: set[str], required: set[str], what: str = "bo
     return value
 
 
+def ecosystem_of(obj: dict, what: str = "body") -> str:
+    if "ecosystem" not in obj:
+        return "plain"
+    value = obj["ecosystem"]
+    if not is_str(value) or value not in ECOSYSTEM_SET:
+        raise validation_error(f"{what} has an invalid ecosystem")
+    return value
+
+
 def require_windows(value, field: str = "windows") -> list[int]:
     if not isinstance(value, list) or not value:
         raise validation_error(f"{field} must be a non-empty list")
@@ -109,26 +111,27 @@ def require_windows(value, field: str = "windows") -> list[int]:
     return list(value)
 
 
-def require_range(value, what: str = "range") -> dict:
+def require_range(value, ecosystem: str, what: str = "range") -> dict:
     obj = require_object(value, {"introduced", "fixed"}, {"introduced", "fixed"}, what)
     out = {}
-    tuples = {}
-    for key in ("introduced", "fixed"):
-        item = obj[key]
+    keys = {}
+    for field in ("introduced", "fixed"):
+        item = obj[field]
         if item is None:
-            out[key] = None
-            tuples[key] = None
+            out[field] = None
+            keys[field] = None
         else:
-            tuples[key] = version_tuple(item)
-            out[key] = item
-    if tuples["introduced"] is not None and tuples["fixed"] is not None:
-        if not tuples["introduced"] < tuples["fixed"]:
+            require_version(ecosystem, item, field)
+            keys[field] = order_key(ecosystem, item)
+            out[field] = item
+    if keys["introduced"] is not None and keys["fixed"] is not None:
+        if not keys["introduced"] < keys["fixed"]:
             raise validation_error("introduced must be older than fixed")
     return out
 
 
 def validate_reset(body) -> dict:
-    """Validate and canonicalise a /_test/reset body (spec §4)."""
+    """Validate and canonicalise a /_test/reset body (stage-1 §4)."""
     obj = require_object(
         body,
         {"teams", "deployments", "feed_token", "scanner_token", "ops_token"},
@@ -222,31 +225,34 @@ def validate_tokens(body) -> dict:
 
 
 def validate_release(body) -> dict:
-    obj = require_object(body, {"package", "version", "day"},
+    obj = require_object(body, {"ecosystem", "package", "version", "day"},
                          {"package", "version", "day"})
+    ecosystem = ecosystem_of(obj)
     package = require_str(obj["package"], "package", PACKAGE_RE)
-    version = obj["version"]
-    version_tuple(version)
+    require_version(ecosystem, obj["version"], "version")
     day = require_int(obj["day"], 0, None, "day")
-    return {"package": package, "version": version, "day": day}
+    return {"ecosystem": ecosystem, "package": package, "version": obj["version"],
+            "day": day}
 
 
 def validate_advisory(body) -> dict:
     obj = require_object(
         body,
-        {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+        {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "day"},
         {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+    ecosystem = ecosystem_of(obj)
     advisory_id = require_str(obj["advisory_id"], "advisory_id", ID_RE)
     package = require_str(obj["package"], "package", PACKAGE_RE)
     ranges_in = obj["ranges"]
     if not isinstance(ranges_in, list) or not (1 <= len(ranges_in) <= 10):
         raise validation_error("ranges must hold 1 to 10 ranges")
-    ranges = [require_range(item, f"ranges[{i}]") for i, item in enumerate(ranges_in)]
+    ranges = [require_range(item, ecosystem, f"ranges[{i}]")
+              for i, item in enumerate(ranges_in)]
     severity = require_int(obj["severity"], 0, 100, "severity")
     likelihood = require_int(obj["likelihood"], 0, 1000, "likelihood")
     day = require_int(obj["day"], 0, None, "day")
-    return {"advisory_id": advisory_id, "package": package, "ranges": ranges,
-            "severity": severity, "likelihood": likelihood, "day": day}
+    return {"advisory_id": advisory_id, "ecosystem": ecosystem, "package": package,
+            "ranges": ranges, "severity": severity, "likelihood": likelihood, "day": day}
 
 
 def validate_exploited(body) -> dict:
@@ -263,16 +269,18 @@ def validate_scan(body) -> dict:
     seen = set()
     packages = []
     for index, entry in enumerate(packages_in):
-        item = require_object(entry, {"package", "version"}, {"package", "version"},
-                              f"packages[{index}]")
+        item = require_object(entry, {"ecosystem", "package", "version"},
+                              {"package", "version"}, f"packages[{index}]")
+        ecosystem = ecosystem_of(item, f"packages[{index}]")
         package = require_str(item["package"], "package", PACKAGE_RE)
-        version = item["version"]
-        version_tuple(version)
-        if package in seen:
+        require_version(ecosystem, item["version"], "version")
+        identity = (ecosystem, package)
+        if identity in seen:
             raise validation_error("a package is listed twice")
-        seen.add(package)
-        packages.append({"package": package, "version": version})
-    packages.sort(key=lambda row: row["package"])
+        seen.add(identity)
+        packages.append({"ecosystem": ecosystem, "package": package,
+                         "version": item["version"]})
+    packages.sort(key=lambda row: (row["ecosystem"], row["package"]))
     return {"day": day, "packages": packages}
 
 
@@ -296,8 +304,32 @@ def validate_plan(body) -> dict:
     return {"day": day, "slots": slots}
 
 
-def validate_after(value) -> tuple[str, str] | None:
-    """`<deployment_id>/<advisory_id>` for GET /exposures, None when omitted."""
+def validate_yank(body) -> dict:
+    obj = require_object(body, {"ecosystem", "package", "version", "day"},
+                         {"package", "version", "day"})
+    ecosystem = ecosystem_of(obj)
+    package = require_str(obj["package"], "package", PACKAGE_RE)
+    require_version(ecosystem, obj["version"], "version")
+    day = require_int(obj["day"], 0, None, "day")
+    return {"ecosystem": ecosystem, "package": package, "version": obj["version"],
+            "day": day}
+
+
+def validate_freeze(body) -> dict:
+    obj = require_object(body, {"deployment_id", "from", "until", "day"},
+                         {"deployment_id", "from", "until", "day"})
+    deployment_id = require_str(obj["deployment_id"], "deployment_id", ID_RE)
+    day = require_int(obj["day"], 0, None, "day")
+    start = require_int(obj["from"], 0, None, "from")
+    until = require_int(obj["until"], 0, None, "until")
+    if start < day:
+        raise validation_error("from must be at least day")
+    if until < start:
+        raise validation_error("until must be at least from")
+    return {"deployment_id": deployment_id, "from": start, "until": until, "day": day}
+
+
+def validate_after(value):
     if value is None:
         return None
     if not is_str(value):
@@ -319,3 +351,11 @@ def validate_limit(value) -> int:
     if number < 1 or number > 500:
         raise validation_error("limit must be an integer from 1 to 500")
     return number
+
+
+def validate_ecosystem_query(value):
+    if value is None:
+        return None
+    if not is_str(value) or value not in ECOSYSTEM_SET:
+        raise validation_error("ecosystem must be one of plain, wren, heron, crane")
+    return value

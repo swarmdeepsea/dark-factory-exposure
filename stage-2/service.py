@@ -1,9 +1,10 @@
-"""Request routing, check ordering and mutations for Exposure stage 1."""
+"""Request routing, check ordering and mutations for Exposure stage 2."""
 from __future__ import annotations
 
 import json
 from urllib.parse import parse_qs, unquote
 
+from dashboard import DASHBOARD_HTML
 from state import State
 from store import Store, build_export_document, canonical_json, parse_export_document
 from validation import (
@@ -12,17 +13,31 @@ from validation import (
     validate_advisory,
     validate_after,
     validate_change,
+    validate_ecosystem_query,
     validate_exploited,
+    validate_freeze,
     validate_limit,
     validate_plan,
     validate_release,
     validate_reset,
     validate_scan,
     validate_tokens,
+    validate_yank,
     validation_error,
 )
+from versions import order_key
 
-PUBLIC_ROUTES = {"health", "export", "reset", "import"}
+
+class HtmlResponse:
+    """A raw HTML response body."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str):
+        self.text = text
+
+
+PUBLIC_ROUTES = {"health", "export", "reset", "import", "dashboard"}
 
 IDEM_VALIDATORS = {
     "tokens": validate_tokens,
@@ -32,6 +47,8 @@ IDEM_VALIDATORS = {
     "scan": validate_scan,
     "change": validate_change,
     "plans_create": validate_plan,
+    "yanks": validate_yank,
+    "freezes": validate_freeze,
 }
 
 PERMISSIONS = {
@@ -43,6 +60,8 @@ PERMISSIONS = {
     "scan": {"scanner"},
     "change": {"ops"},
     "plans_create": {"ops"},
+    "yanks": {"feed"},
+    "freezes": {"ops", "team"},
     "deployment_get": {"ops", "team"},
     "exposures_list": {"ops", "team"},
     "summary": {"ops"},
@@ -50,11 +69,13 @@ PERMISSIONS = {
 
 
 def match_route(method: str, path: str):
-    """Return (route, params) for a normalized path, or (None, {})."""
+    """Return (route, params) for a path, or (None, {}) for unknown routes."""
     parts = [unquote(segment) for segment in path.split("/")[1:]]
     if method == "GET":
         if path == "/health":
             return "health", {}
+        if path == "/dashboard":
+            return "dashboard", {}
         if path == "/_test/export":
             return "export", {}
         if path == "/exposures":
@@ -78,6 +99,10 @@ def match_route(method: str, path: str):
             return "advisories_create", {}
         if path == "/plans":
             return "plans_create", {}
+        if path == "/yanks":
+            return "yanks", {}
+        if path == "/freezes":
+            return "freezes", {}
         if len(parts) == 3 and parts[0] == "advisories" and parts[2] == "exploited":
             return "advisory_exploited", {"advisory_id": parts[1]}
         if len(parts) == 3 and parts[0] == "deployments" and parts[2] == "scans":
@@ -144,6 +169,8 @@ class Service:
             raise ApiError(404, "not_found", "unknown route")
         if route == "health":
             return 200, {"status": "ok"}, 0
+        if route == "dashboard":
+            return 200, HtmlResponse(DASHBOARD_HTML), 0
         if route == "export":
             document = build_export_document(store.state)
             return 200, document, store.latest_seq
@@ -186,7 +213,6 @@ class Service:
             body = self._list_exposures(store, state, caller, query_string)
             return 200, body, store.latest_seq
 
-        # POST mutation endpoints: body -> idempotency key -> stale_time -> state
         if route not in IDEM_VALIDATORS:
             raise ApiError(404, "not_found", "unknown route")
         parsed = parse_json_body(raw_body)
@@ -232,13 +258,16 @@ class Service:
                                  response, event)
 
         if route == "releases":
-            package, version = validated["package"], validated["version"]
-            if version in state.releases.get(package, {}):
+            ecosystem, package, version = (validated["ecosystem"], validated["package"],
+                                           validated["version"])
+            version_key = order_key(ecosystem, version)
+            if version_key in state.releases.get((ecosystem, package), {}):
                 return self._refuse(store, state, caller, key, path, canonical, 409,
                                     "already_released", "release already exists")
-            response = {"release": {"package": package, "version": version, "day": day}}
-            event = {"t": "release", "release": {"package": package, "version": version,
-                                                 "day": day}}
+            release = {"ecosystem": ecosystem, "package": package,
+                       "version": version, "day": day}
+            response = {"release": release}
+            event = {"t": "release", "release": release}
             return self._succeed(store, state, caller, key, path, canonical, 201,
                                  response, event)
 
@@ -249,6 +278,7 @@ class Service:
                                     "already_exists", "advisory already exists")
             public = {
                 "advisory_id": advisory_id,
+                "ecosystem": validated["ecosystem"],
                 "package": validated["package"],
                 "ranges": validated["ranges"],
                 "severity": validated["severity"],
@@ -277,7 +307,8 @@ class Service:
         if route == "scan":
             deployment_id = params["deployment_id"]
             for item in validated["packages"]:
-                if item["version"] not in state.releases.get(item["package"], {}):
+                version_key = order_key(item["ecosystem"], item["version"])
+                if version_key not in state.releases.get((item["ecosystem"], item["package"]), {}):
                     return self._refuse(store, state, caller, key, path, canonical, 409,
                                         "unknown_release",
                                         "a scanned package version has not been released")
@@ -287,7 +318,8 @@ class Service:
                 "team_id": dep["team_id"],
                 "criticality": dep["criticality"],
                 "windows": list(dep["windows"]),
-                "packages": [{"package": item["package"], "version": item["version"]}
+                "packages": [{"ecosystem": item["ecosystem"], "package": item["package"],
+                              "version": item["version"]}
                              for item in validated["packages"]],
                 "last_scan_day": day,
             }
@@ -305,8 +337,11 @@ class Service:
                 "team_id": dep["team_id"],
                 "criticality": validated.get("criticality", dep["criticality"]),
                 "windows": list(validated.get("windows", dep["windows"])),
-                "packages": [{"package": name, "version": dep["packages"][name]}
-                             for name in sorted(dep["packages"])],
+                "packages": [
+                    {"ecosystem": ecosystem, "package": package,
+                     "version": dep["packages"][(ecosystem, package)]}
+                    for ecosystem, package in sorted(dep["packages"])
+                ],
                 "last_scan_day": dep["last_scan_day"],
             }
             response = {"deployment": projected}
@@ -316,6 +351,37 @@ class Service:
             if "windows" in validated:
                 event["windows"] = list(validated["windows"])
             return self._succeed(store, state, caller, key, path, canonical, 200,
+                                 response, event)
+
+        if route == "yanks":
+            ecosystem, package, version = (validated["ecosystem"], validated["package"],
+                                           validated["version"])
+            version_key = order_key(ecosystem, version)
+            record = state.releases.get((ecosystem, package), {}).get(version_key)
+            if record is None:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "unknown_release", "release has not been released")
+            if record["yanked"]:
+                return self._refuse(store, state, caller, key, path, canonical, 409,
+                                    "already_yanked", "release is already yanked")
+            yank = {"ecosystem": ecosystem, "package": package,
+                    "version": record["version"], "day": day}
+            response = {"yank": yank}
+            event = {"t": "yank", "yank": yank}
+            return self._succeed(store, state, caller, key, path, canonical, 200,
+                                 response, event)
+
+        if route == "freezes":
+            deployment_id = validated["deployment_id"]
+            dep = state.deployments.get(deployment_id)
+            if dep is None or (caller.startswith("team:") and dep["team_id"] != caller[5:]):
+                return self._refuse(store, state, caller, key, path, canonical, 404,
+                                    "not_found", "unknown deployment")
+            freeze = {"deployment_id": deployment_id, "from": validated["from"],
+                      "until": validated["until"], "day": day}
+            response = {"freeze": freeze}
+            event = {"t": "freeze", "freeze": freeze}
+            return self._succeed(store, state, caller, key, path, canonical, 201,
                                  response, event)
 
         if route == "plans_create":
@@ -369,9 +435,11 @@ class Service:
         query = parse_qs(query_string, keep_blank_values=True)
         limit_raw = self._single_query(query, "limit")
         after_raw = self._single_query(query, "after")
+        ecosystem_raw = self._single_query(query, "ecosystem")
         deployment_raw = self._single_query(query, "deployment_id")
         limit = validate_limit(limit_raw)
         after = validate_after(after_raw)
+        ecosystem_filter = validate_ecosystem_query(ecosystem_raw)
         kind = caller_kind(caller)
         team_id = caller[5:] if kind == "team" else None
         if deployment_raw is not None:
@@ -392,12 +460,16 @@ class Service:
             if not exposures:
                 continue
             for advisory_id in sorted(exposures):
+                exposure = exposures[advisory_id]
+                if ecosystem_filter is not None and \
+                        exposure["ecosystem"] != ecosystem_filter:
+                    continue
                 if after_key is not None and (dep_id, advisory_id) <= after_key:
                     continue
                 if len(page) >= limit:
                     has_more = True
                     break
-                page.append(state.exposure_public(exposures[advisory_id]))
+                page.append(state.exposure_public(exposure))
             if has_more:
                 break
         return {"exposures": page, "has_more": has_more}

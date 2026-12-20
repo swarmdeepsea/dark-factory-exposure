@@ -1,33 +1,31 @@
-"""Domain state and deterministic event application for Exposure stage 1.
+"""Domain state and deterministic event application for Exposure stage 2.
 
-All state lives in a `State`.  Every accepted request (and every recorded
-refusal that carried an idempotency key) is represented by one event; applying
-the event mutates the state, appends it to `state.events`, and registers its
-idempotency response.  Persistence and export/import replay these events, so
-live handling and recovery share one code path.
+Packages are identified by (ecosystem, package); versions compare in their
+ecosystem's order; yanks, freezes and shared-slot plans are tracked.  Every
+accepted request is one event; persistence and export/import replay events.
 """
 from __future__ import annotations
 
+import functools
 from bisect import bisect_left, bisect_right
 
 from validation import (
     ApiError,
     PACKAGE_RE,
     ID_RE,
-    PACKAGE_RE as _PKG,
     is_int,
     is_str,
-    parse_version,
     validate_advisory,
     validate_change,
-    validate_exploited,
+    validate_freeze,
     validate_plan,
     validate_release,
     validate_reset,
     validate_scan,
     validate_tokens,
-    validation_error,
+    validate_yank,
 )
+from versions import ECOSYSTEM_SET, order_key
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
@@ -43,43 +41,44 @@ def fix_by(opened_day: int, severity: int) -> int:
     return opened_day + 180
 
 
-def parse_ranges(ranges: list[dict]) -> list[tuple[tuple[int, int, int] | None,
-                                                   tuple[int, int, int] | None]]:
+def parse_ranges(ecosystem: str, ranges: list[dict]):
     out = []
     for item in ranges:
         introduced = item["introduced"]
         fixed = item["fixed"]
-        out.append((parse_version(introduced) if introduced is not None else None,
-                    parse_version(fixed) if fixed is not None else None))
+        out.append((order_key(ecosystem, introduced) if introduced is not None else None,
+                    order_key(ecosystem, fixed) if fixed is not None else None))
     return out
 
 
-def inside_parsed(version_t: tuple[int, int, int], parsed) -> bool:
+def inside_parsed(version_key, parsed) -> bool:
     for introduced, fixed in parsed:
-        if (introduced is None or version_t >= introduced) and \
-                (fixed is None or version_t < fixed):
+        if (introduced is None or version_key >= introduced) and \
+                (fixed is None or version_key < fixed):
             return True
     return False
 
 
 class State:
-    """All state of one Exposure stage-1 service."""
+    """All state of one Exposure stage-2 service."""
 
     def __init__(self):
         self.teams: dict[str, dict] = {}
         self.deployments: dict[str, dict] = {}
         self.active_tokens: dict[str, str] = {}
         self.used_tokens: set[str] = set()
-        self.releases: dict[str, dict[str, int]] = {}
+        # package key (ecosystem, package) -> version key -> {version, day, yanked}
+        self.releases: dict[tuple[str, str], dict] = {}
         self.advisories: dict[str, dict] = {}
-        self.advisories_by_package: dict[str, list[str]] = {}
+        self.advisories_by_package: dict[tuple[str, str], list[str]] = {}
         self.open_exposures: dict[str, dict[str, dict]] = {}
         self.plans: dict[int, dict] = {}
+        self.freezes: dict[str, list[dict]] = {}
         self.highest_day: int = 0
         self.idem: dict[tuple[str, str], dict] = {}
         self.idem_seq: dict[tuple[str, str], int] = {}
         self.events: list[dict] = []
-        self._version_cache: dict[str, tuple[list[tuple[int, int, int]], list[str]]] = {}
+        self._version_cache: dict[tuple[str, str], tuple[list, list]] = {}
         self._summary_cache: dict | None = None
 
     # ---- reset / init --------------------------------------------------------------
@@ -111,6 +110,7 @@ class State:
         self.advisories = {}
         self.advisories_by_package = {}
         self.plans = {}
+        self.freezes = {}
         self.highest_day = 0
         self.idem = {}
         self.idem_seq = {}
@@ -120,19 +120,21 @@ class State:
 
     # ---- read helpers --------------------------------------------------------------
 
-    def version_lists(self, package: str) -> tuple[list[tuple[int, int, int]], list[str]]:
-        """Forward-sorted (tuples, strings) of every released version of a package."""
-        cached = self._version_cache.get(package)
+    def version_lists(self, package_key: tuple[str, str]):
+        """Forward-sorted (version keys, release records) for a package."""
+        cached = self._version_cache.get(package_key)
         if cached is None:
-            pairs = sorted((parse_version(v), v) for v in self.releases.get(package, {}))
-            cached = ([t for t, _ in pairs], [v for _, v in pairs])
-            self._version_cache[package] = cached
+            items = sorted(self.releases.get(package_key, {}).items(),
+                           key=lambda pair: pair[0])
+            cached = ([key for key, _ in items], [record for _, record in items])
+            self._version_cache[package_key] = cached
         return cached
 
     def advisory_public(self, advisory_id: str) -> dict:
         adv = self.advisories[advisory_id]
         return {
             "advisory_id": adv["advisory_id"],
+            "ecosystem": adv["ecosystem"],
             "package": adv["package"],
             "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]}
                        for r in adv["ranges"]],
@@ -149,8 +151,11 @@ class State:
             "team_id": dep["team_id"],
             "criticality": dep["criticality"],
             "windows": list(dep["windows"]),
-            "packages": [{"package": name, "version": dep["packages"][name]}
-                         for name in sorted(dep["packages"])],
+            "packages": [
+                {"ecosystem": ecosystem, "package": package,
+                 "version": dep["packages"][(ecosystem, package)]}
+                for ecosystem, package in sorted(dep["packages"])
+            ],
             "last_scan_day": dep["last_scan_day"],
         }
 
@@ -159,6 +164,7 @@ class State:
         return {
             "deployment_id": exposure["deployment_id"],
             "advisory_id": exposure["advisory_id"],
+            "ecosystem": exposure["ecosystem"],
             "package": exposure["package"],
             "version": exposure["version"],
             "opened_day": exposure["opened_day"],
@@ -194,87 +200,183 @@ class State:
 
     # ---- plans ---------------------------------------------------------------------
 
+    def is_frozen(self, deployment_id: str, day: int) -> bool:
+        for freeze in self.freezes.get(deployment_id, ()):
+            if freeze["from"] <= day <= freeze["until"]:
+                return True
+        return False
+
+    def _exposure_weight(self, deployment_id: str, exposure: dict, day: int) -> int:
+        dep = self.deployments[deployment_id]
+        adv = self.advisories[exposure["advisory_id"]]
+        exploited_day = adv["exploited_day"]
+        exploited_factor = 10 if (exploited_day is not None and exploited_day <= day) else 1
+        late_factor = 5 if day > exposure["fix_by"] else 1
+        return dep["criticality"] * adv["severity"] * exploited_factor * late_factor
+
+    def _candidate_weights(self, dep: dict, deployment_id: str, package_key: tuple[str, str],
+                           weighted_advisories: list, day: int):
+        """For each open exposure on package_key, compute closed weights over non-yanked
+        releases newer than the running version via merged range difference arrays."""
+        ecosystem, package = package_key
+        running = dep["packages"].get(package_key)
+        if running is None:
+            return None
+        running_key = order_key(ecosystem, running)
+        keys, records = self.version_lists(package_key)
+        # drop yanked and non-newer entries into candidate lists
+        candidates = [(v_key, record["version"])
+                      for v_key, record in zip(keys, records)
+                      if not record["yanked"] and v_key > running_key]
+        if not candidates:
+            return None
+        cand_keys = [v_key for v_key, _ in candidates]
+        count = len(candidates)
+        diff_weight = [0] * (count + 1)
+        diff_covered = [0] * (count + 1)
+        total_weight = 0
+        for adv, weight in weighted_advisories:
+            total_weight += weight
+            spans = []
+            for introduced, fixed in adv["_parsed"]:
+                lo = 0 if introduced is None else bisect_left(cand_keys, introduced)
+                hi = count if fixed is None else bisect_left(cand_keys, fixed)
+                if lo < hi:
+                    spans.append((lo, hi))
+            if not spans:
+                continue
+            spans.sort()
+            merged = []
+            for lo, hi in spans:
+                if merged and lo <= merged[-1][1]:
+                    if hi > merged[-1][1]:
+                        merged[-1] = (merged[-1][0], hi)
+                else:
+                    merged.append((lo, hi))
+            for lo, hi in merged:
+                diff_weight[lo] -= weight
+                diff_weight[hi] += weight
+                diff_covered[lo] -= 1
+                diff_covered[hi] += 1
+        out = []
+        running_weight = total_weight
+        running_covered = len(weighted_advisories)
+        for idx in range(count):
+            running_weight += diff_weight[idx]
+            running_covered += diff_covered[idx]
+            if running_covered > 0:
+                out.append((cand_keys[idx], candidates[idx][1], running_weight))
+        return out
+
+    @staticmethod
+    def _option_cmp(a: dict, b: dict) -> int:
+        if a["value"] != b["value"]:
+            return -1 if a["value"] > b["value"] else 1
+        if a["first"] != b["first"]:
+            return -1 if a["first"] < b["first"] else 1
+        if a["ecosystem"] != b["ecosystem"]:
+            return -1 if a["ecosystem"] < b["ecosystem"] else 1
+        if a["package"] != b["package"]:
+            return -1 if a["package"] < b["package"] else 1
+        if a["version_key"] != b["version_key"]:
+            return -1 if a["version_key"] > b["version_key"] else 1
+        return 0
+
     def compute_plan(self, day: int, slots: int) -> list[dict]:
-        """Lead ruling 7 policy: per (deployment, package) choose the released newer
-        version closing the greatest total open weight (tie: newest), rank pairs by
-        weight closed desc, lower deployment_id, lower package, and take the top slots.
-        No non-closing upgrades are added."""
+        """Slot-aware improved policy: choose slot groups by total open weight closed
+        on the plan day (tie newest version, lower first deployment/ecosystem/package),
+        take up to `slots` groups under one-upgrade-per-(deployment, package), cover
+        every required pair when slots remain (rule 4), and never add non-closing
+        upgrades.  Only windowed, non-frozen deployments and released non-yanked
+        versions newer than running are considered."""
         if slots <= 0:
             return []
-        pair_candidates = []
+        shared_options: dict[tuple, dict] = {}
+        plain_options: list[dict] = []
         for deployment_id, dep in self.deployments.items():
-            if (day % 7) not in dep["windows"]:
+            if (day % 7) not in dep["windows"] or self.is_frozen(deployment_id, day):
                 continue
             exposures = self.open_exposures.get(deployment_id)
             if not exposures:
                 continue
-            criticality = dep["criticality"]
-            by_package: dict[str, list[tuple[dict, int]]] = {}
-            for advisory_id, exposure in exposures.items():
-                adv = self.advisories[advisory_id]
-                package = adv["package"]
-                if package not in dep["packages"]:
+            by_package: dict[tuple[str, str], list] = {}
+            for exposure in exposures.values():
+                adv = self.advisories[exposure["advisory_id"]]
+                package_key = (adv["ecosystem"], adv["package"])
+                if package_key not in dep["packages"]:
                     continue
-                exploited_day = adv["exploited_day"]
-                exploited_factor = 10 if (exploited_day is not None
-                                          and exploited_day <= day) else 1
-                late_factor = 5 if day > exposure["fix_by"] else 1
-                weight = criticality * adv["severity"] * exploited_factor * late_factor
-                by_package.setdefault(package, []).append((adv, weight))
-            for package, weighted_advisories in by_package.items():
-                running_t = parse_version(dep["packages"][package])
-                tuples, versions = self.version_lists(package)
-                start = bisect_right(tuples, running_t)
-                count = len(tuples) - start
-                if count <= 0:
+                weight = self._exposure_weight(deployment_id, exposure, day)
+                by_package.setdefault(package_key, []).append((adv, weight))
+            for package_key, weighted_advisories in by_package.items():
+                ecosystem, package = package_key
+                closed = self._candidate_weights(dep, deployment_id, package_key,
+                                                 weighted_advisories, day)
+                if not closed:
                     continue
-                candidates_t = tuples[start:]
-                candidates_v = versions[start:]
-                # Difference arrays: start with every open exposure closed by every
-                # candidate, then subtract each advisory's covered version intervals.
-                diff_weight = [0] * (count + 1)
-                diff_covered = [0] * (count + 1)
-                total_weight = 0
-                for adv, weight in weighted_advisories:
-                    total_weight += weight
-                    spans = []
-                    for introduced, fixed in adv["_parsed"]:
-                        lo = 0 if introduced is None else bisect_left(candidates_t, introduced)
-                        hi = count if fixed is None else bisect_left(candidates_t, fixed)
-                        if lo < hi:
-                            spans.append((lo, hi))
-                    if not spans:
-                        continue
-                    spans.sort()
-                    merged = []
-                    for lo, hi in spans:
-                        if merged and lo <= merged[-1][1]:
-                            if hi > merged[-1][1]:
-                                merged[-1] = (merged[-1][0], hi)
-                        else:
-                            merged.append((lo, hi))
-                    for lo, hi in merged:
-                        diff_weight[lo] -= weight
-                        diff_weight[hi] += weight
-                        diff_covered[lo] -= 1
-                        diff_covered[hi] += 1
-                running_weight = total_weight
-                running_covered = len(weighted_advisories)
-                best_weight = None
-                best_version = None
-                for index in range(count):
-                    running_weight += diff_weight[index]
-                    running_covered += diff_covered[index]
-                    if running_covered > 0:
-                        # candidates are in ascending order, so >= breaks ties newest
-                        if best_weight is None or running_weight >= best_weight:
-                            best_weight = running_weight
-                            best_version = candidates_v[index]
-                if best_version is not None:
-                    pair_candidates.append((-best_weight, deployment_id, package, best_version))
-        pair_candidates.sort(key=lambda row: (row[0], row[1], row[2]))
-        return [{"deployment_id": deployment_id, "package": package, "version": version}
-                for _, deployment_id, package, version in pair_candidates[:slots]]
+                if ecosystem == "plain":
+                    best_weight = None
+                    best_version = None
+                    best_key = None
+                    for version_key, version_text, weight in closed:
+                        # closed is ascending by version_key; >= breaks ties newest
+                        if best_weight is None or weight >= best_weight:
+                            best_weight = weight
+                            best_version = version_text
+                            best_key = version_key
+                    plain_options.append({
+                        "kind": "plain", "ecosystem": ecosystem, "package": package,
+                        "version": best_version, "version_key": best_key,
+                        "value": best_weight, "members": [deployment_id],
+                        "member_weights": {deployment_id: best_weight},
+                        "first": deployment_id,
+                    })
+                else:
+                    for version_key, version_text, weight in closed:
+                        key = (ecosystem, package, version_key)
+                        option = shared_options.get(key)
+                        if option is None:
+                            option = {
+                                "kind": "shared", "ecosystem": ecosystem,
+                                "package": package, "version": version_text,
+                                "version_key": version_key, "value": 0,
+                                "members": [], "member_weights": {},
+                            }
+                            shared_options[key] = option
+                        option["value"] += weight
+                        option["members"].append(deployment_id)
+                        option["member_weights"][deployment_id] = weight
+        options = plain_options + list(shared_options.values())
+        for option in options:
+            option["members"].sort()
+            option["first"] = option["members"][0]
+        options.sort(key=functools.cmp_to_key(self._option_cmp))
+        covered: set[tuple[str, str, str]] = set()
+        selected = []
+        for option in options:
+            if len(selected) >= slots:
+                break
+            ecosystem, package = option["ecosystem"], option["package"]
+            uncovered = [dep_id for dep_id in option["members"]
+                         if (dep_id, ecosystem, package) not in covered]
+            if not uncovered:
+                continue
+            group_weight = sum(option["member_weights"][dep_id] for dep_id in uncovered)
+            for dep_id in uncovered:
+                covered.add((dep_id, ecosystem, package))
+            selected.append({
+                "ecosystem": ecosystem, "package": package,
+                "version": option["version"], "members": sorted(uncovered),
+                "group_weight": group_weight,
+            })
+        rows = []
+        for group in selected:
+            for dep_id in group["members"]:
+                rows.append((-group["group_weight"], dep_id, group["ecosystem"],
+                             group["package"], group["version"]))
+        rows.sort()
+        return [{"deployment_id": dep_id, "ecosystem": ecosystem,
+                 "package": package, "version": version}
+                for _, dep_id, ecosystem, package, version in rows]
 
     # ---- event application ---------------------------------------------------------
 
@@ -309,11 +411,8 @@ class State:
         if slot in self.idem:
             raise ReplayError("duplicate idempotency record")
         self.idem[slot] = {
-            "caller": caller,
-            "key": key,
-            "path": record["path"],
-            "body": record["body"],
-            "status": record["status"],
+            "caller": caller, "key": key, "path": record["path"],
+            "body": record["body"], "status": record["status"],
             "response": response,
         }
 
@@ -327,7 +426,7 @@ class State:
             raise ReplayError("event has unexpected or missing fields")
 
     def _apply(self, ev: dict) -> None:
-        """Validate and apply one event (live or replay). Raises ReplayError on bad events."""
+        """Validate and apply one canonical stage-2 event (live or replay)."""
         if not isinstance(ev, dict) or not is_str(ev.get("t")):
             raise ReplayError("event must be an object with a type")
         kind = ev["t"]
@@ -351,29 +450,34 @@ class State:
                 release = validate_release(ev["release"])
                 if release != ev["release"]:
                     raise ReplayError("release event is not canonical")
-                package, version, day = release["package"], release["version"], release["day"]
-                if version in self.releases.get(package, {}):
+                ecosystem, package, version, day = (release["ecosystem"], release["package"],
+                                                    release["version"], release["day"])
+                version_key = order_key(ecosystem, version)
+                book = self.releases.setdefault((ecosystem, package), {})
+                if version_key in book:
                     raise ReplayError("duplicate release in event stream")
                 self._register_idem(ev["idem"])
-                self.releases.setdefault(package, {})[version] = day
-                self._version_cache.pop(package, None)
+                book[version_key] = {"version": version, "day": day, "yanked": False}
+                self._version_cache.pop((ecosystem, package), None)
                 self.highest_day = max(self.highest_day, day)
 
             elif kind == "advisory":
                 self._event_keys(ev, {"t", "advisory", "idem"})
                 raw = ev["advisory"]
                 if not isinstance(raw, dict) or set(raw.keys()) != {
-                        "advisory_id", "package", "ranges", "severity", "likelihood",
-                        "published_day", "exploited_day"}:
+                        "advisory_id", "ecosystem", "package", "ranges", "severity",
+                        "likelihood", "published_day", "exploited_day"}:
                     raise ReplayError("advisory event has wrong fields")
                 if raw["exploited_day"] is not None:
                     raise ReplayError("new advisory must not be exploited")
                 checked = validate_advisory({
-                    "advisory_id": raw["advisory_id"], "package": raw["package"],
-                    "ranges": raw["ranges"], "severity": raw["severity"],
-                    "likelihood": raw["likelihood"], "day": raw["published_day"]})
+                    "advisory_id": raw["advisory_id"], "ecosystem": raw["ecosystem"],
+                    "package": raw["package"], "ranges": raw["ranges"],
+                    "severity": raw["severity"], "likelihood": raw["likelihood"],
+                    "day": raw["published_day"]})
                 public = {
-                    "advisory_id": checked["advisory_id"], "package": checked["package"],
+                    "advisory_id": checked["advisory_id"],
+                    "ecosystem": checked["ecosystem"], "package": checked["package"],
                     "ranges": checked["ranges"], "severity": checked["severity"],
                     "likelihood": checked["likelihood"], "published_day": checked["day"],
                     "exploited_day": None,
@@ -410,7 +514,9 @@ class State:
                 if checked != {"day": ev["day"], "packages": ev["packages"]}:
                     raise ReplayError("scan event is not canonical")
                 for item in checked["packages"]:
-                    if item["version"] not in self.releases.get(item["package"], {}):
+                    package_key = (item["ecosystem"], item["package"])
+                    version_key = order_key(item["ecosystem"], item["version"])
+                    if version_key not in self.releases.get(package_key, {}):
                         raise ReplayError("scan event names an unreleased package version")
                 self._register_idem(ev["idem"])
                 self._apply_scan(deployment_id, checked["day"], checked["packages"])
@@ -451,6 +557,47 @@ class State:
                 self._rotate_token(checked["target"], checked["token"])
                 self.highest_day = max(self.highest_day, checked["day"])
 
+            elif kind == "yank":
+                self._event_keys(ev, {"t", "yank", "idem"})
+                raw = ev["yank"]
+                if not isinstance(raw, dict) or set(raw.keys()) != {
+                        "ecosystem", "package", "version", "day"}:
+                    raise ReplayError("yank event has wrong fields")
+                checked = validate_yank(raw)
+                if checked != raw:
+                    raise ReplayError("yank event is not canonical")
+                ecosystem, package = checked["ecosystem"], checked["package"]
+                package_key = (ecosystem, package)
+                version_key = order_key(ecosystem, checked["version"])
+                record = self.releases.get(package_key, {}).get(version_key)
+                if record is None or record["version"] != checked["version"]:
+                    raise ReplayError("yank event names an unknown release")
+                if record["yanked"]:
+                    raise ReplayError("yank event repeats a yank")
+                self._register_idem(ev["idem"])
+                record["yanked"] = True
+                self._version_cache.pop(package_key, None)
+                self.highest_day = max(self.highest_day, checked["day"])
+
+            elif kind == "freeze":
+                self._event_keys(ev, {"t", "freeze", "idem"})
+                raw = ev["freeze"]
+                if not isinstance(raw, dict) or set(raw.keys()) != {
+                        "deployment_id", "from", "until", "day"}:
+                    raise ReplayError("freeze event has wrong fields")
+                checked = validate_freeze(raw)
+                if checked != raw:
+                    raise ReplayError("freeze event is not canonical")
+                deployment_id = checked["deployment_id"]
+                if deployment_id not in self.deployments:
+                    raise ReplayError("freeze event names an unknown deployment")
+                self._register_idem(ev["idem"])
+                self.freezes.setdefault(deployment_id, []).append({
+                    "deployment_id": deployment_id, "from": checked["from"],
+                    "until": checked["until"], "day": checked["day"],
+                })
+                self.highest_day = max(self.highest_day, checked["day"])
+
             elif kind == "plan":
                 self._event_keys(ev, {"t", "plan", "idem"})
                 plan_in = ev["plan"]
@@ -462,24 +609,52 @@ class State:
                 if not isinstance(upgrades, list):
                     raise ReplayError("plan upgrades must be a list")
                 clean_upgrades = []
+                seen_pairs = set()
                 for upgrade in upgrades:
                     if not isinstance(upgrade, dict) or set(upgrade.keys()) != {
-                            "deployment_id", "package", "version"}:
+                            "deployment_id", "ecosystem", "package", "version"}:
                         raise ReplayError("plan upgrade has wrong fields")
                     if not is_str(upgrade["deployment_id"]) or \
                             upgrade["deployment_id"] not in self.deployments:
                         raise ReplayError("plan upgrade names an unknown deployment")
-                    if not is_str(upgrade["package"]) or not PACKAGE_RE.fullmatch(upgrade["package"]):
+                    if not is_str(upgrade["ecosystem"]) or \
+                            upgrade["ecosystem"] not in ECOSYSTEM_SET:
+                        raise ReplayError("plan upgrade has a bad ecosystem")
+                    if not is_str(upgrade["package"]) or \
+                            not PACKAGE_RE.fullmatch(upgrade["package"]):
                         raise ReplayError("plan upgrade has a bad package")
-                    if parse_version(upgrade["version"]) is None if is_str(upgrade["version"]) else True:
+                    version_key = order_key(upgrade["ecosystem"], upgrade["version"]) \
+                        if is_str(upgrade["version"]) else None
+                    if version_key is None:
                         raise ReplayError("plan upgrade has a bad version")
+                    package_key = (upgrade["ecosystem"], upgrade["package"])
+                    release_record = self.releases.get(package_key, {}).get(version_key)
+                    if release_record is None:
+                        raise ReplayError("plan upgrade names an unreleased version")
+                    if release_record["yanked"]:
+                        raise ReplayError("plan upgrade names a yanked version")
+                    pair = (upgrade["deployment_id"], upgrade["ecosystem"],
+                            upgrade["package"])
+                    if pair in seen_pairs:
+                        raise ReplayError("plan upgrades one pair twice")
+                    seen_pairs.add(pair)
                     clean_upgrades.append({
                         "deployment_id": upgrade["deployment_id"],
+                        "ecosystem": upgrade["ecosystem"],
                         "package": upgrade["package"],
                         "version": upgrade["version"],
                     })
-                if len(clean_upgrades) > checked["slots"]:
-                    raise ReplayError("plan uses more upgrades than slots")
+                # Slot cost check (shared non-plain groups)
+                groups = set()
+                plain_count = 0
+                for upgrade in clean_upgrades:
+                    if upgrade["ecosystem"] == "plain":
+                        plain_count += 1
+                    else:
+                        groups.add((upgrade["ecosystem"], upgrade["package"],
+                                    order_key(upgrade["ecosystem"], upgrade["version"])))
+                if plain_count + len(groups) > checked["slots"]:
+                    raise ReplayError("plan uses more slots than allowed")
                 if checked["day"] in self.plans:
                     raise ReplayError("duplicate plan day in event stream")
                 self._register_idem(ev["idem"])
@@ -508,33 +683,43 @@ class State:
     # ---- mutation primitives used by _apply ---------------------------------------
 
     def token_unavailable(self, token: str) -> bool:
-        """A token is taken if held before or if it equals any id (ruling 1/2)."""
         return (token in self.used_tokens or token in self.teams
                 or token in self.deployments or token in self.advisories)
 
     def _store_advisory(self, public: dict) -> None:
-        internal = dict(public)
-        internal["ranges"] = [{"introduced": r["introduced"], "fixed": r["fixed"]}
-                              for r in public["ranges"]]
-        internal["_parsed"] = parse_ranges(public["ranges"])
+        internal = {
+            "advisory_id": public["advisory_id"],
+            "ecosystem": public["ecosystem"],
+            "package": public["package"],
+            "ranges": [{"introduced": r["introduced"], "fixed": r["fixed"]}
+                       for r in public["ranges"]],
+            "severity": public["severity"],
+            "likelihood": public["likelihood"],
+            "published_day": public["published_day"],
+            "exploited_day": public["exploited_day"],
+        }
+        internal["_parsed"] = parse_ranges(public["ecosystem"], public["ranges"])
         self.advisories[public["advisory_id"]] = internal
-        self.advisories_by_package.setdefault(public["package"], []).append(
-            public["advisory_id"])
+        package_key = (public["ecosystem"], public["package"])
+        self.advisories_by_package.setdefault(package_key, []).append(public["advisory_id"])
 
     def _open_advisory_exposures(self, public: dict) -> None:
         advisory_id = public["advisory_id"]
+        ecosystem = public["ecosystem"]
         package = public["package"]
         adv = self.advisories[advisory_id]
         parsed = adv["_parsed"]
         day = public["published_day"]
+        package_key = (ecosystem, package)
         for deployment_id, dep in self.deployments.items():
-            version = dep["packages"].get(package)
+            version = dep["packages"].get(package_key)
             if version is None:
                 continue
-            if inside_parsed(parse_version(version), parsed):
+            if inside_parsed(order_key(ecosystem, version), parsed):
                 self.open_exposures.setdefault(deployment_id, {})[advisory_id] = {
                     "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
+                    "ecosystem": ecosystem,
                     "package": package,
                     "version": version,
                     "opened_day": day,
@@ -543,27 +728,30 @@ class State:
 
     def _apply_scan(self, deployment_id: str, day: int, packages: list[dict]) -> None:
         dep = self.deployments[deployment_id]
-        new_packages = {item["package"]: item["version"] for item in packages}
+        new_packages = {(item["ecosystem"], item["package"]): item["version"]
+                        for item in packages}
         exposures = self.open_exposures.setdefault(deployment_id, {})
         for advisory_id in list(exposures.keys()):
             adv = self.advisories[advisory_id]
-            package = adv["package"]
-            version = new_packages.get(package)
-            if version is not None and inside_parsed(parse_version(version), adv["_parsed"]):
+            package_key = (adv["ecosystem"], adv["package"])
+            version = new_packages.get(package_key)
+            if version is not None and inside_parsed(
+                    order_key(adv["ecosystem"], version), adv["_parsed"]):
                 exposures[advisory_id]["version"] = version
             else:
                 del exposures[advisory_id]
-        for package in sorted(new_packages):
-            version = new_packages[package]
-            version_t = parse_version(version)
-            for advisory_id in self.advisories_by_package.get(package, ()):
+        for ecosystem, package in sorted(new_packages):
+            version = new_packages[(ecosystem, package)]
+            version_key = order_key(ecosystem, version)
+            for advisory_id in self.advisories_by_package.get((ecosystem, package), ()):
                 if advisory_id in exposures:
                     continue
                 adv = self.advisories[advisory_id]
-                if inside_parsed(version_t, adv["_parsed"]):
+                if inside_parsed(version_key, adv["_parsed"]):
                     exposures[advisory_id] = {
                         "deployment_id": deployment_id,
                         "advisory_id": advisory_id,
+                        "ecosystem": ecosystem,
                         "package": package,
                         "version": version,
                         "opened_day": day,
@@ -573,10 +761,7 @@ class State:
         dep["last_scan_day"] = day
 
     def _rotate_token(self, target: dict, token: str) -> None:
-        if "role" in target:
-            caller = target["role"]
-        else:
-            caller = "team:" + target["team_id"]
+        caller = target["role"] if "role" in target else "team:" + target["team_id"]
         old = None
         for existing, owner in self.active_tokens.items():
             if owner == caller:
@@ -591,7 +776,7 @@ class State:
 
 
 def replay_events(events) -> State:
-    """Rebuild a State from an event list, validating every event."""
+    """Rebuild a State from canonical stage-2 events, validating every event."""
     if not isinstance(events, list):
         raise ReplayError("events must be a list")
     state = State()
@@ -600,3 +785,78 @@ def replay_events(events) -> State:
     for event in events:
         state._apply(event)
     return state
+
+
+def upgrade_legacy_events(events) -> list[dict]:
+    """Map a frozen stage-1 event list into canonical stage-2 events (all plain).
+
+    Only the domain payloads are widened; nested idempotency responses are kept
+    byte-for-byte as stored so completed stage-1 responses replay unchanged.
+    """
+    if not isinstance(events, list):
+        raise ReplayError("events must be a list")
+    upgraded = []
+    for ev in events:
+        if not isinstance(ev, dict) or not is_str(ev.get("t")):
+            raise ReplayError("legacy event must be an object with a type")
+        kind = ev["t"]
+        if kind == "reset":
+            upgraded.append(ev)
+        elif kind == "release":
+            if set(ev.keys()) != {"t", "release", "idem"} or not isinstance(ev["release"], dict):
+                raise ReplayError("legacy release event has wrong fields")
+            raw = ev["release"]
+            if set(raw.keys()) != {"package", "version", "day"}:
+                raise ReplayError("legacy release payload has wrong fields")
+            upgraded.append({"t": "release", "idem": ev["idem"], "release": {
+                "ecosystem": "plain", "package": raw["package"],
+                "version": raw["version"], "day": raw["day"]}})
+        elif kind == "advisory":
+            if set(ev.keys()) != {"t", "advisory", "idem"} or not isinstance(ev["advisory"], dict):
+                raise ReplayError("legacy advisory event has wrong fields")
+            raw = ev["advisory"]
+            if set(raw.keys()) != {"advisory_id", "package", "ranges", "severity",
+                                   "likelihood", "published_day", "exploited_day"}:
+                raise ReplayError("legacy advisory payload has wrong fields")
+            upgraded.append({"t": "advisory", "idem": ev["idem"], "advisory": {
+                "advisory_id": raw["advisory_id"], "ecosystem": "plain",
+                "package": raw["package"], "ranges": raw["ranges"],
+                "severity": raw["severity"], "likelihood": raw["likelihood"],
+                "published_day": raw["published_day"],
+                "exploited_day": raw["exploited_day"]}})
+        elif kind == "scan":
+            if set(ev.keys()) != {"t", "deployment_id", "day", "packages", "idem"}:
+                raise ReplayError("legacy scan event has wrong fields")
+            packages = ev["packages"]
+            if not isinstance(packages, list):
+                raise ReplayError("legacy scan packages must be a list")
+            widened = []
+            for item in packages:
+                if not isinstance(item, dict) or set(item.keys()) != {"package", "version"}:
+                    raise ReplayError("legacy scan package has wrong fields")
+                widened.append({"ecosystem": "plain", "package": item["package"],
+                                "version": item["version"]})
+            upgraded.append({"t": "scan", "deployment_id": ev["deployment_id"],
+                             "day": ev["day"], "packages": widened, "idem": ev["idem"]})
+        elif kind == "plan":
+            if set(ev.keys()) != {"t", "plan", "idem"} or not isinstance(ev["plan"], dict):
+                raise ReplayError("legacy plan event has wrong fields")
+            plan = ev["plan"]
+            if set(plan.keys()) != {"day", "slots", "upgrades"} or \
+                    not isinstance(plan["upgrades"], list):
+                raise ReplayError("legacy plan payload has wrong fields")
+            widened = []
+            for upgrade in plan["upgrades"]:
+                if not isinstance(upgrade, dict) or set(upgrade.keys()) != {
+                        "deployment_id", "package", "version"}:
+                    raise ReplayError("legacy plan upgrade has wrong fields")
+                widened.append({"deployment_id": upgrade["deployment_id"],
+                                "ecosystem": "plain", "package": upgrade["package"],
+                                "version": upgrade["version"]})
+            upgraded.append({"t": "plan", "idem": ev["idem"], "plan": {
+                "day": plan["day"], "slots": plan["slots"], "upgrades": widened}})
+        elif kind in ("exploited", "change", "token", "refusal"):
+            upgraded.append(ev)
+        else:
+            raise ReplayError(f"legacy event type {kind!r} is not from a stage-1 service")
+    return upgraded
