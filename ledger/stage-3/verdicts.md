@@ -1,5 +1,44 @@
 # Stage-3 verifier verdicts (newest first)
 
+## 2026-12-20T18:04Z — FAIL (F3-01 still open; pending fix round 2) — revision `9ee8b813d2bafdc4cf3417ff34e6fec1e3dacc58`
+
+- W3-A fix round 1 for F3-01, verified in separate worktree
+  `/Users/safwaan/dark-factory/band-work/verify/s3-9ee8b81`. `stage-3/state.py` only
+  diff from `9f84b16`; stage-1 diff vs frozen `81466f5` empty; stage-2 diff vs frozen
+  `6c7a6be` empty. No product code edited by verifier.
+
+### Passed on 9ee8b81
+
+- Clean `--no-cache` build; container `-e PORT=8080 -p 18080:8080`; first `200 /health`
+  in 0.917 s.
+- Supplied harness isolated, fresh `exposure-s3-03` (s3-01/s3-02 preserved): stage 1
+  pass, upgrade source stage-1 built; stage 2 pass, upgrade source stage-2 built;
+  stage 3 pass; stage 4 probe fail expected; `highest contiguous stage: 3`,
+  `claimed stage: 3 on the shipped checks`.
+- Verifier API suite 103/103 passed, 0 failed, 0 policy-deviations in 22.5 s
+  (`band-work/checks/verifier-s3-04.log/.json`); quarter loss 426,765 vs stage-3
+  starting policy 433,580 (difference −6,815, unchanged from 9f84b16), as_of all 28
+  days exact, rules 3/4 requirements/closure sets pass.
+- Dashboard Playwright PASS at 1440x900 and 390x844
+  (`verifier-s3-dashboard-02.log`, screenshots `dashboard-s3-02/`).
+
+### Open failure — F3-01 [BLOCKER] (§2 1 s request limit; planner latency at full volume)
+
+- `verifier-s3-timing-04.log`: PASS with thin margin — 4,095 volume requests, max
+  **0.956 s** (only 44 ms under limit), p95 0.016 s, slow=0; concurrency max 0.074 s.
+- `verifier-s3-timing-05.log`: **FAIL** — 4,095 volume requests, max **1.172 s**,
+  slow=1: `plan day 0 (slots 1): 1.172s > 1.0s`; top4 all plans: day 0 1.172 s, day 14
+  0.738 s, day 16 0.685 s, day 15 0.653 s; concurrency max 0.076 s; export 0.21 MB;
+  180/180 plan days completed.
+- `verifier-s3-timing-06.log`: PASS with thin margin — max **0.924 s**, p95 0.011 s,
+  slow=0; top4 all plans: day 0 0.924 s, day 133 0.798 s, day 144 0.641 s, day 132
+  0.547 s; concurrency max 0.083 s.
+- Host load during runs ~4.8–5.8 (another application >130% CPU), but the required
+  1 s limit was exceeded on a plan request and worst-case plans remain near 1 s rather
+  than the <=0.4 s comfortable margin target. Round-2 fix assigned by lead; verdict
+  stays FAIL until round 2 is verified on fresh isolated harness, 103 checks + quarter,
+  dashboard and at least two full-volume timing runs with comfortable margin.
+
 ## 2026-12-20T17:40Z — FAIL (open F3-01, pending fix round 1) — revision `9f84b1682ab71e723497d12f1fe90bd8df64df00`
 
 - Work unit W3-B. Verified in separate worktree `/Users/safwaan/dark-factory/band-work/verify/s3-9f84b16`.

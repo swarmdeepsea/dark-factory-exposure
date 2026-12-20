@@ -41,9 +41,11 @@ class Meter:
             return
         vals = sorted(e for _, e in self.samples)
         p95 = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
+        top = sorted(self.samples, key=lambda x: x[1], reverse=True)[:4]
         print(f"[{label}] requests={len(vals)} max={max(vals):.3f}s "
               f"p95={p95:.3f}s mean={statistics.mean(vals):.3f}s "
-              f"slow={len(self.slow)} errors={len(self.errors)}")
+              f"slow={len(self.slow)} errors={len(self.errors)} "
+              f"top4={[(l, round(t, 3)) for l, t in top]}")
 
 
 def post_timed(api: Api, meter: Meter, label, path, body, token, limit=LIMIT,
