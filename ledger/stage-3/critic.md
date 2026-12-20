@@ -468,6 +468,38 @@ byte-identical to the measured snapshot; only Dockerfile comment/RUN.md differ):
   reviewed behaviour passed (independent probes, 103/103 verifier API checks,
   dashboard, metrics).
 
+### F3-01 recheck on fix revision `9ee8b813d2bafdc4cf3417ff34e6fec1e3dacc58`
+
+- **Diff review:** fix changes only `stage-3/state.py` (+ decisions): prunes target/holder
+  releases whose requirements name non-running packages, skips holder upgrades still
+  violating the moved required package, checks slot budget earlier, caches
+  candidate/weights/bundle/gain results keyed by deployment running signature + per-package
+  release/yank revisions + slots, and drops provably unreachable pending retries. Frozen
+  stage-1/2 diffs empty. Pruning/caching look sound for rule 3/4 validity; policy/paths
+  otherwise unchanged (stage-3 code diff only state.py).
+- **Still failing timing margin:** verifier on `9ee8b81`:
+  - `verifier-s3-timing-04.log`: PASS with max **0.956 s** (slow=0) — only 44 ms under
+    the 1 s limit, far above lead target <= 0.4 s.
+  - `verifier-s3-timing-05.log` (slowest labels): **FAIL** — volume stage 81.6 s,
+    4095 requests max **1.172 s**, slow=1: **plan day 0 (slots 1): 1.172 s**; top4 also
+    plan day 14 0.738 s, day 16 0.685 s, day 15 0.653 s; concurrency max 0.076 s;
+    `TIMING CHECK S3: FAIL`.
+- **Cause:** caching helps repeat calls but `compute_plan` still precomputes a
+  requirement-aware bundle (`_find_bundle`) for every eligible (deployment, package,
+  target) before ranking/selection — at full volume cold day 0 has ~9,000
+  deployment×package descriptors / 54,000 exposures, so the warm-up pass alone exceeds
+  1 s even with `slots=1`; later days still >0.65 s on some plans. Pruning dead branches
+  reduced per-search cost but did not remove the all-pairs precompute.
+- **Needed:** avoid evaluating all bundles up front — rank cheap closed-weight/per-slot
+  upper bounds first, evaluate bundles lazily in descending potential value, stop once
+  the top `slots` slot groups (including shared non-plain groups across deployments) are
+  fixed and remaining upper bounds cannot beat them; evaluate requirement feasibility at
+  group/deployment level only for candidates that can enter the plan; target worst-case
+  plan <= 0.4 s. Policy/tie-break and rule 3/4 completeness must stay identical.
+- **Verdict on `9ee8b81`: OPEN with F3-01 [BLOCKER]** (all other rev 9f84b16 checks still
+  pass on it: verifier-s3-04 103/103 PASS; dashboard PASS; supplied harness isolated
+  exposure-s3-03 claimed stage 3).
+
 ### Dashboard regression review on committed `9f84b16`
 
 Re-ran `seats/critic/review_dashboard_s2.py` on the committed stage-3 snapshot at desktop
