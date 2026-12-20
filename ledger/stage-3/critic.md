@@ -347,8 +347,117 @@ checks.
   requirements, rule 4 closure sets, yanks and freezes (all plans passed `world_3.World`
   checks). Bundle-wave profiles (`shared`/`staggered`) show 12–15% loss reduction;
   standard 23%; all six 16.55%.
-- Build losses on the same quarters will be appended once the stage-3 build is committed.
+- Build losses on the same quarters are below.
 - Note: `newest` currently chooses the first feasible newest target with a minimal
   requirement repair; a planner may additionally group same-version joint sets across
   deployments for shared slots (the starting policy already shares identical groups when
   the same versions are chosen).
+
+### Committed build `9f84b1682ab71e723497d12f1fe90bd8df64df00` vs starting policy
+
+Measured by playing the same six identical `world_3.make_quarter(seed, profile=...)`
+default quarters against the committed stage-3 service via HTTP + `world_3.World` checks
+through `metric_stage3.py`/`run_http_metric_stage3.py` (the committed source files are
+byte-identical to the measured snapshot; only Dockerfile comment/RUN.md differ):
+
+| seed | profile | §14 stage-3 starting policy | build 9f84b16 | reduction |
+|---:|---|---:|---:|---:|
+| 1 | standard | 224,254,905 | 113,517,862 | 49.38% |
+| 1 | shared | 321,947,473 | 144,755,853 | 55.04% |
+| 1 | staggered | 315,087,379 | 122,164,090 | 61.23% |
+| 2 | standard | 190,237,627 | 105,578,272 | 44.50% |
+| 2 | shared | 316,175,777 | 145,442,121 | 54.00% |
+| 2 | staggered | 301,897,251 | 110,108,925 | 63.53% |
+| — | **standard total** | **414,492,532** | **219,096,134** | **47.14%** |
+| — | **shared total** | **638,123,250** | **290,197,974** | **54.52%** |
+| — | **staggered total** | **616,984,630** | **232,273,015** | **62.35%** |
+| — | **all six** | **1,669,600,412** | **741,567,123** | **55.58%** |
+
+- Build loss 741,567,123 vs starting policy 1,669,600,412: difference -928,033,289
+  (-55.58%); per-quarter reductions 44.50%..63.53%; mean held-score formula
+  `100*(start-loss)/start` over these six quarters = **54.61/100**.
+- **Single highest-value change (implemented in 9f84b16):** requirement-aware joint
+  upgrade bundles with shared-slot group scoring. For each eligible
+  (deployment, package) choose the released non-yanked target version closing the most
+  open exposure weight (tie newest) and compute a rule-3-valid joint bundle by repairing
+  requirements together (newest compatible dependency versions); score actions by closed
+  weight gain per added slot, apply greedily recomputing shared-slot cost/incremental
+  gain/merged rule 3, then complete rule 4 closure sets when cost < slots, and emit
+  upgrades in lead-ruling-8 order. This extends the critic's `newest` joint-upgrade
+  change with cross-deployment shared-slot scoring (16.55% -> 55.58% total reduction).
+  All six plans passed `world_3.World` rule 3/rule 4 validation and daily `via`
+  comparisons.
+
+## Review of committed revision 9f84b1682ab71e723497d12f1fe90bd8df64df00
+
+- **Scope/frozen checks:** `git diff 81466f5..9f84b16 -- stage-1` is empty and
+  `git diff 6c7a6be..9f84b16 -- stage-2` is empty (both earlier stages untouched).
+  `stage-3/` has 9 files (Dockerfile, RUN.md, app.py, dashboard.py, service.py, state.py,
+  store.py, validation.py, versions.py), no `.git`/data, committed with
+  `ledger/stage-3/decisions.md`. Diff of the committed `stage-3/` code files against my
+  measured snapshot is empty; only the Dockerfile comment and RUN.md documentation
+  changed (still copying all 9 files, stdlib only, no external hosts).
+- **Code review highlights:** `requires` validation/echo (strict `{package, range}`,
+  same ecosystem implicit, no self/duplicates, <=10, bounds validated in release
+  ecosystem, `[]` default); release lookup by `(ecosystem, package)` + version order key
+  so alternate spellings pick the same release requirements; `via` computed from running
+  packages/release requires using the lead ruling 7 graph (edges regardless of holds,
+  top-level = no incoming edge, deduped sorted names, cycle => `[]`); rule 3 checked per
+  deployment on the joint post-upgrade running map (moved-holder/required-package
+  requirements, untouched broken requirements allowed, non-running required package
+  fails); compressed stage-3 v3 export `gzip+base64` with full event history and
+  `history_floor`, plan-response compaction, and stage-1/2 import widening with `requires:
+  []` / old idempotency responses preserved; copy-on-write day views copy top-level maps
+  and every view-affecting mutation replaces nested dicts/lists (scan, change,
+  advisory/flag, exposures), so earlier `as_of` views stay immutable; reset clears views
+  and floor; `as_of` validation order `limit -> after -> as_of -> ecosystem ->
+  deployment_id`; dashboard unchanged (ignores extra `via` field in `/exposures`).
+- **Independent probes (`seats/critic/probe_stage3.py`) on committed code:** all passed
+  (0 fails): requires validation/echo/duplicates/default/order; via chain + broken
+  requirement edge + cycle [] + missing-required solo + self-requirement rejection;
+  spec joint closure example (slots=3 requires api2+worker2+libz1.1; slots=2 empty; libz
+  2.0 disallowed), untouched broken requirement allows unrelated upgrade, requirement on
+  non-running package blocks upgrade, shared-slot joint upgrades across two deployments;
+  `as_of` timeline (open/close/reopen, exploit day, criticality/windows changes,
+  historical exposures `version`/`via`/`opened_day`/`fix_by`/`exploited`/`overdue`,
+  summary day/counts/risk, deployment `criticality`/`windows`/`packages`/`last_scan_day`,
+  `as_of=0` valid, `as_of > highest`/negative/empty/float/+1/repeated -> 422, validation
+  before deployment 404, team scoping/404); live frozen-stage-2 compressed export ->
+  stage-3 import (204), old cached release response replayed exact old shape, exposures
+  carry `via`, `as_of < floor` -> 422 for exposures/summary/deployment at floor and after
+  advancing a day, `as_of == floor` imported state, stage-3 export/import preserves floor
+  and history, reset clears floor.
+- **Verifier first run (`verifier-s3-01.log`, 96/103 + policy deviation) failures were
+  check-side / run-order issues, not product defects:** individually against the committed
+  service each failing check passes fresh (`s3_plans_rule3_rule4_spec_example`,
+  `s3_plans_rule3_requirements_joint_and_untouched`,
+  `s3_export_import_roundtrip_with_history_requires`, `s3_dashboard_http_surface`,
+  `quarter_s3_*`); first-run errors were a verifier `expect_true` arity bug, quarter
+  release posts omitting `requires` while asserting echo, and cross-check contamination
+  of shared verifier ctx state. Verifier rerun `verifier-s3-03.log`: **103 passed, 0
+  failed, 0 policy deviations**; dashboard check desktop+narrow PASS. (Timing check
+  status appended below.)
+### F3-01 [BLOCKER] Plan latency exceeds the 1 s limit at full data volume
+
+- **Evidence:** verifier `verifier-s3-timing-01.log` (full volume 20 teams / 300
+  deployments / 100 packages / 3,000 releases / 600 advisories / 30 packages per
+  deployment / 180 plan days, slots=1): `requests=4095 max=1.876s p95=0.007s mean=0.030s
+  slow=2 errors=0`; the two slow requests are **plan day 76: 1.136 s** and **plan day
+  124: 1.876 s** (limit 1 s). Concurrency stage passed (50 concurrent scans/reads/plans
+  max 0.063 s); export 0.21 MB; 180/180 plan days completed; `TIMING CHECK S3: FAIL`.
+  Verifier started a confirmation rerun (`verifier-s3-timing-02.log`).
+- **Requirement broken:** §2 per-request timeout 1 s (plans at data volume) and §17
+  planner performance; a plan request over the limit would time out during graded quarter
+  play (World `REQUEST_LIMIT = 1.0`), breaking the quarter score.
+- **Likely cause / suggested fix:** `State.compute_plan` precomputes a full
+  requirement-aware bundle (`_find_bundle` DFS, max_states=120 per target) for every
+  eligible `(deployment, package, target)` before ranking/selecting, independent of
+  `slots`. At late-quarter full volume many packages/exposures make occasional bundle
+  searches exceed 1 s even when `slots=1`. Fix direction: cheap closed-weight upper
+  bounds first and lazy bundle evaluation in descending potential value (for `slots=1`
+  stop once a feasible best action is found/lower bounds cannot win), cache
+  `_find_bundle`/rule3 checks across actions/versions, and tighten the DFS state budget
+  or pre-check structurally impossible target/requirement combinations.
+- **Status:** OPEN on `9f84b16` — verdict is **OPEN with F3-01 [BLOCKER]** until a fix
+  revision brings every volume plan request under 1 s. All other reviewed behaviour
+  passed (independent probes, 103/103 verifier API checks, dashboard, metrics).
