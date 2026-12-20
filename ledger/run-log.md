@@ -7,6 +7,7 @@ Seats: @safwaanuddin/builder, @safwaanuddin/verifier, @safwaanuddin/critic (coor
 | Work unit | Started (UTC) | Frozen (UTC) | Fix rounds | Notes |
 |---|---|---|---|---|
 | stage-1 | 2026-12-20T16:39:00Z | 2026-12-20T16:56:10Z | 1 | stage-1 tree `81466f59ccf940cd6cf2467498b1b66a9f175a14` (fix round 1 on top of `b538548`); verifier PASS on 81466f5, isolated check `exposure-s1-03` claimed stage 1 (8/8, stage-2 probe fail, no overshoot), 69/69 own checks, timing/volume PASS; critic CLEAR on 81466f5, quarter loss -51.27% vs §14 baseline; frozen |
+| stage-2 | 2026-12-20T16:56:50Z | — | 0 | stage-2 baseline copied from frozen stage-1 (`4ece4a5`); criteria committed; W2-A/W2-B/W2-C to be dispatched |
 
 ## Work-unit timing summary
 
