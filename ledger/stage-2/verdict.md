@@ -43,3 +43,22 @@ suite, real-browser dashboard checks and timing/volume/concurrency.
 
 Full history and details: `ledger/stage-2/verdicts.md`. No product code edited by the
 verifier.
+
+## Lead freeze decision — 2026-12-20T17:15:00Z
+
+- **Frozen revision:** stage-2 tree `6c7a6bee7691123f9356029a7875d1dfd77e0df6`
+  (byte-identical to `stage-2/` at this freeze commit; `git diff 6c7a6be HEAD -- stage-2`
+  is empty). `stage-1/` remains byte-identical to frozen `81466f5` (zero diff).
+- **Verifier:** PASS on `6c7a6be`, recorded at `90e244b` (91/91 own checks, real-browser
+  dashboard checks desktop 1440x900 and narrow 390x844, timing/volume/concurrency PASS,
+  clean build; supplied harness isolated run `exposure-s2-02` -> stage 1 pass 8/8,
+  stage 2 pass 12/12, stage 3 probe fail expected, claimed stage 2, highest contiguous 2).
+- **Critic:** CLEAR on `6c7a6be`, recorded at `9a59b1c`: no open BLOCKER or MAJOR; 10-seed
+  quarter loss 224,597,710 vs stage-2 starting policy 557,222,403 (-59.69%, mean score
+  59.88/100, matches independent reference exactly, slowest request 0.128 s); dashboard
+  review passed at 1440x900 and 390x844 with 3 optional MINOR polish notes (U2-01 raw
+  error wording, U2-02 "50 exposures shown" hint, U2-03 favicon 404 noise) recorded and
+  left unfixed.
+- **Fix rounds used:** 0 of 3.
+- **Decision:** Stage 2 is complete and frozen. `stage-2/` must not be modified once the
+  stage-3 spec is opened; stage 3 starts from a copy of this folder.
