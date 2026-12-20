@@ -44,10 +44,21 @@ behaviour affecting correctness, metric or scale; **MINOR** = edge/ambiguity.
   `/_test/import`; restart durability; concurrency; data-volume performance; isolated-mode
   no-outbound; RUN.md command; quarter-loss scoring.
 
-**Verifier checks:** no verifier ledger/probe/check files exist in the shared workspace as of
-this writing (ledger has only `criteria.md`; room artifacts empty). Every gap below is
-therefore unexercised by both shipped and (known) verifier checks. I will mark verifier
-coverage once its checks are published.
+**Verifier checks (as of 22:13 local):** `ledger/stage-1/verifier-checks/` has appeared
+while this was being written. Currently on disk: `check_exposure_s1.py`, `common.py`,
+`registry.py`, and `checks_api.py` (17 checks: health; reset valid/invalid/highest-day/token
+replacement; auth missing/unknown 401; role matrix 403/404; tokens rotation/taken/validation;
+releases valid/invalid/duplicate/idempotency-header; advisories valid/invalid/duplicate/flag
+and basic `/_test/export`+`import` roundtrip inside the auth check). `check_exposure_s1.py`
+also imports `checks_fleet`, `checks_resilience`, `checks_quarter`, which are NOT on disk
+yet. Gaps below are unexercised by the shipped checks and by the verifier checks currently
+on disk; I will reconcile this section once the remaining verifier modules land. Even
+covering `checks_api.py`, the main uncovered areas are: scans/changes/deployment GET/
+exposures lifecycle/fix_by bands/overdue/summary risk factors; GET /exposures filters,
+pagination, team scoping; plans rules/slots/already_planned/metric; idempotency replay/reuse/
+scoping/persistence; export/import completeness and tamper rejection; crash durability;
+concurrency and scale; check-order precedence across roles/paths; hidden `/_test` auth
+tolerance; query-param validation.
 
 ## Gap list
 
