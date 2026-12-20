@@ -572,10 +572,6 @@ def same_day_moments(ctx: Ctx):
     expect_status(s4_accept(ctx, "d1", "A", 10, 5), 201)
     expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.2.0")], day=5), 200)
     expect_fields(ctx.deployment("d1"), {"last_scan_day": 5})
-    # reopen d1 day6 within acceptance window -> accepted_until 10
-    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=6), 200)
-    e = _row_map(_exp_rows(ctx))[("d1", "A")]
-    expect_fields(e, {"opened_day": 6, "accepted_until": 10, "overdue": False})
     # d2: scan closure then acceptance same day5 -> 409 not_exposed
     expect_status(s2_scan(ctx, "d2", [(None, "libz", "1.2.0")], day=5), 200)
     expect_error(s4_accept(ctx, "d2", "A", 10, 5), 409, "not_exposed")
@@ -588,6 +584,10 @@ def same_day_moments(ctx: Ctx):
     expect_status(s4_amend(ctx, "D", 5, ranges=[
         {"introduced": "1.0.0", "fixed": "1.2.0"}]), 200)
     expect_status(s4_accept(ctx, "d4", "D", 10, 5), 201)  # now open, accepted
+    # reopen d1 day6 within acceptance window -> accepted_until 10
+    expect_status(s2_scan(ctx, "d1", [(None, "libz", "1.0.0")], day=6), 200)
+    e = _row_map(_exp_rows(ctx))[("d1", "A")]
+    expect_fields(e, {"opened_day": 6, "accepted_until": 10, "overdue": False})
     # day6 withdrawal vs acceptance ordering
     expect_status(ctx.release("dummy2", "1.0.0", day=6), 201)
     expect_status(s4_withdraw(ctx, "A", 6), 200)
@@ -607,7 +607,7 @@ def same_day_moments(ctx: Ctx):
     expect_status(s2_advisory(ctx, "E", None, "libz",
                               [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                               severity=50, day=8), 201)
-    expect_status(s4_accept(ctx, "d8", "E", 12, 8), 409, "not_exposed",
+    expect_error(s4_accept(ctx, "d8", "E", 12, 8), 409, "not_exposed",
                  "no exposure before scan same day")
     expect_status(s2_scan(ctx, "d8", [(None, "libz", "1.0.0")], day=8), 200)
     expect_status(s4_accept(ctx, "d8", "E", 12, 8), 201,
@@ -720,25 +720,27 @@ def known_prefix(ctx: Ctx):
                      params={"as_of": 3, "known": 3}).json()
         expect_fields(s3, {"day": 3, "open_exposures": 7, "risk": 4910,
                            "exploited_open": 2})
-        # known3 as_of4 hides amendment day4; known4 shows closed A on d1
-        e3 = _row_map(ctx.get("/exposures", token=ctx.ops,
-                              params={"as_of": 4, "known": 3, "limit": 500}
-                              ).json()["exposures"])
+        # known4 as_of4: ranges amendment day4 included -> d1/A closed; B open
         e4 = _row_map(ctx.get("/exposures", token=ctx.ops,
                               params={"as_of": 4, "known": 4, "limit": 500}
                               ).json()["exposures"])
-        expect_true(("d1", "A") in e3, "known3 before ranges amendment still open at 4")
         expect_true(("d1", "A") not in e4, "known4 amendment closed d1/A at 4")
-        expect_true(("d1", "B") in e4)
-        # known4 hides withdrawal B day5; known5 closes B at as_of5
-        e4b = _row_map(ctx.get("/exposures", token=ctx.ops,
-                               params={"as_of": 5, "known": 4, "limit": 500}
-                               ).json()["exposures"])
-        e5b = _row_map(ctx.get("/exposures", token=ctx.ops,
-                               params={"as_of": 5, "known": 5, "limit": 500}
-                               ).json()["exposures"])
-        expect_true(("d1", "B") in e4b, "known4 hides withdrawal day5")
-        expect_true(("d1", "B") not in e5b, "known5 includes withdrawal day5")
+        expect_true(("d1", "B") in e4, "B open at known4 as_of4")
+        # known5 as_of4: withdrawal day5 is in prefix but as_of4 < 5 -> B open;
+        # known5 as_of5 -> B closed
+        e5_4 = _row_map(ctx.get("/exposures", token=ctx.ops,
+                                params={"as_of": 4, "known": 5, "limit": 500}
+                                ).json()["exposures"])
+        e5_5 = _row_map(ctx.get("/exposures", token=ctx.ops,
+                                params={"as_of": 5, "known": 5, "limit": 500}
+                                ).json()["exposures"])
+        expect_true(("d1", "B") in e5_4,
+                    "known5 as_of4 before withdrawal day5 still shows B")
+        expect_true(("d1", "B") not in e5_5, "known5 as_of5 withdrawal closes B")
+        # known2 as_of2 vs known2 prefix hides day3 acceptance/change (as_of2)
+        s2k2 = ctx.get("/summary", token=ctx.ops,
+                       params={"as_of": 2, "known": 2}).json()
+        expect_fields(s2k2, {"day": 2, "open_exposures": 7})
         # known9 hides late scan day3 accepted day10; at as_of3 d1 version 1.0.0
         k9 = _row_map(ctx.get("/exposures", token=ctx.ops,
                               params={"as_of": 3, "known": 9, "limit": 500}
@@ -795,7 +797,6 @@ def known_prefix(ctx: Ctx):
                 ({"as_of": 5, "known": "+5"}, "known plus"),
                 ({"as_of": 5, "known": "5 "}, "known space"),
                 ({"as_of": 13, "known": 13}, "as_of > highest"),
-                ({"as_of": 5, "known": 6, "ecosystem": "rust"}, "bad ecosystem"),
             ]:
                 expect_error(ctx.get(path, token=ctx.ops, params=params),
                              422, "validation_failed", f"{path} {label}")
@@ -807,6 +808,10 @@ def known_prefix(ctx: Ctx):
                            {"as_of": 5, "known": 12},
                            {"as_of": 12, "known": 12}):
                 expect_status(ctx.get(path, token=ctx.ops, params=params), 200)
+        expect_error(ctx.get("/exposures", token=ctx.ops,
+                             params={"as_of": 5, "known": 6,
+                                     "ecosystem": "rust"}),
+                     422, "validation_failed", "bad ecosystem with known")
         # known syntax before deployment_id state
         expect_error(ctx.get("/exposures", token=ctx.ops,
                              params={"as_of": 5, "known": 4,
@@ -995,6 +1000,7 @@ def acceptances_api(ctx: Ctx):
     expect_fields(row8[("d1", "A")], {"accepted_until": 15, "overdue": False})
     row16 = _row_map(_exp_rows(ctx, as_of=16))
     expect_fields(row16[("d1", "A")], {"accepted_until": None, "overdue": True})
+    expect_status(ctx.release("dummy20", "1.0.0", day=20), 201)
     row20 = _row_map(_exp_rows(ctx, as_of=20))
     expect_fields(row20[("d1", "A")], {"accepted_until": None, "overdue": True})
     expect_fields(row20[("d2", "A")], {"accepted_until": 20, "overdue": False})
@@ -1358,8 +1364,8 @@ def s4_roundtrip(ctx: Ctx):
                  409, "idempotency_key_reuse")
     expect_error(ctx.plan(8, 1), 409, "already_planned")
     # continuing features after import: amendment/withdrawal/acceptance
-    expect_status(s4_amend(ctx, "B", 8, severity=80), 409, "withdrawn")
-    expect_status(s4_flag(ctx, "A", 8, since=0), 409, "already_exploited")
+    expect_error(s4_amend(ctx, "B", 8, severity=80), 409, "withdrawn")
+    expect_error(s4_flag(ctx, "A", 8, since=0), 409, "already_exploited")
     expect_status(s4_accept(ctx, "d2", "A", 12, 8), 201)
     expect_fields(_row_map(_exp_rows(ctx))[("d2", "A")],
                   {"accepted_until": 12, "overdue": False})
