@@ -289,8 +289,83 @@ Written before the first stage-4 build handoff (2026-12-20), from a line-by-line
   new GET/list responses and new POSTs use stage-4 fields; re-export keeps stored old
   responses untouched.
 
+## Reconciliation: lead rulings `949981f` and verifier checks `c29730a`
+
+Lead rulings on A4-01..A4-12 are recorded in `ledger/stage-4/lead-rulings.md` (15 numbered
+rulings). All ambiguities above are resolved; the binding points for review are:
+legacy floors per document type (stage-3: `known`/scan floor H, `as_of` floor 0, scan
+accepted iff `day >= max(H, highest-14)`; stage-1/2: `as_of`/scan/`known` floor H;
+stage-4 export preserves floors; reset clears); late-scan response is the current
+deployment record; error priority withdrawn -> already_exploited -> before_publication;
+`known=K` prefix is all accepted 200/201 requests before the first accepted request with
+`day > K` (any endpoint cuts, refused requests do not; `K == highest` includes all so far);
+deployment GET ignores unknown params, repeated `as_of` 422; acceptance open-exposure
+check is on current end-of-timeline state, then 201 raises day; acceptance coverage is
+pair+`[from,until]` including reopened episodes; plan exclusion/weights evaluated on plan
+day; `known > as_of` uses severity at `as_of` inside the prefix; stage-4 records always
+carry `amended_day`/`withdrawn_day`/`accepted_until`, legacy stored replays keep old shape;
+re-flagging an exploited advisory is `already_exploited` with no change; moment ordering
+`(day, acceptance order)` includes late scans; acceptance validation/response exact;
+amendment/withdrawal details.
+
+Verifier W4-B (`c29730a`) added `checks_s4.py` (19 stage-4 checks), stage-4 quarter checks
+(`quarter_s4_*`, custom 28-day model with starting-policy baseline), `timing_check_s4.py`
+(full-volume incl. amendment/withdrawal/acceptance/known and full-history export/import),
+`dashboard_check_s4.py` (Playwright desktop/narrow), plus updated fleet/resilience checks
+(late-scan window in `checks_fleet.py`). These cover most of G4-01..G4-38. Remaining
+behaviours still not exercised by shipped/verifier checks — critic probes will target
+them, and verifier should add any it can before handoff:
+
+- **R4-01 Ordering/idempotency on the new routes:** missing/unknown token 401 and
+  duplicate `Idempotency-Key` header; refusal caching for amendments/withdrawals
+  (`withdrawn`, `stale_time`) and acceptances (`not_exposed`, `stale_time`); replay of an
+  amendment/withdrawal/acceptance after the highest day advanced or after withdrawal
+  returns the original response; caller scope surviving token rotation and concurrent
+  same-key retries on new routes; refusals on new routes do not raise highest accepted day.
+- **R4-02 Amendment/withdrawal validation breadth:** heron/crane ecosystem range bounds
+  and same-version spellings; wrong-type range list/elements, invalid/overlong versions;
+  amendment then withdrawal preserves `amended_day`/current ranges/severity; future-day
+  withdrawal; multiple same-day amendments in acceptance order.
+- **R4-03 Late-scan/revision history interactions:** late scan dated before advisory
+  publication (opens at publication day) or before withdrawal (creates historical episode
+  closed at withdrawal day; absent now); late scan changing `via` (other package's
+  requires) while exposure stays open; repeated identical-package late scan; late scan
+  day 0; late scan rebuilding an amended ranges history; late scan below highest accepted
+  but within 14 days when the deployment's prior last scan is lower (current vs as_of).
+- **R4-04 `known` cut by non-exposure endpoints and query corners:** accepted plan,
+  token rotation, yank or freeze with `day > K` cuts the prefix (verifier tests release
+  only); default limit 100 with known; team token summary forbidden with known; repeated
+  known/as_of plus `after`/limit ordering.
+- **R4-05 Acceptance/plan corners:** acceptance with `day > highest accepted` while
+  exposure open (201 raises day); `until == day`; `from` in body rejected 422; plan with
+  only an accepted exposure and free slots is empty (rule 4 skips accepted); plan
+  requested before a same-day acceptance is stored unchanged; plan day > highest accepted
+  with acceptance `until` between; acceptance refusal cached after exposure later opens;
+  day>highest acceptance open-exposure check; acceptance after stage-3 import.
+- **R4-06 Legacy floor interaction:** after advancing far past H on a legacy import,
+  scan acceptance is `day >= max(H, highest-14)` (combined floor and late window, not
+  tested yet); stage-3 import followed by stage-4 amendment/withdrawal/acceptance and a
+  late scan at/above floor.
+- **R4-07 Stage-4 export/import concurrency and tamper breadth:** export concurrent with
+  amendment/withdrawal/acceptance/late-scan writes (existing concurrent-export check uses
+  only pre-stage-4 writes); structurally invalid stage-4 docs (not only wrong hash) 422
+  atomic; kill -9 second crash after new stage-4 state; reset clears amendments/
+  withdrawals/acceptances/known cuts; stage-4 export/import of accepted_until/exploited
+  since/known cuts covered by `s4_roundtrip`/`s4_restart`, but re-export after more
+  stage-4 writes not.
+- **R4-08 Full-volume timing specifics:** timing_check_s4 covers amendment/withdrawal/
+  acceptance/known/export-import/plans; critic will additionally check late-scan rebuild
+  latency and post-late-scan exposure reads at volume, plus `GET /exposures` with known
+  across filters under load.
+- **R4-09 World_4 profiles and metric:** verifier `quarter_s4` uses a custom 28-day model
+  (no `world_4.make_quarter`, no `shared`/`staggered`/`interrupted` profiles, no late
+  flags/acceptances/late scans in the seeded play). Critic runs `metric_stage4.py` on
+  `world_4.make_quarter` seeds 1-2 x standard/shared/staggered/interrupted and will report
+  reference vs build losses and the single highest-value change.
+
 ## Next
 
-- Build `metric_stage4.py` (stage-4 reference starting policy + independent probes) while
-  builder works; measure identical seeded quarters for all four profiles once the first
-  stage-4 handoff lands, then review revisions and record tagged findings/verdicts here.
+- Finish stage-4 reference losses (`metric_stage4.py`) on seeds 1-2 x four profiles;
+  when the first stage-4 build handoff lands, inspect diff, run independent probes for
+  R4-01..R4-08, measure build on identical quarters, review dashboard, and record tagged
+  findings/verdicts here.
