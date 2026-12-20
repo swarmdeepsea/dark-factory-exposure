@@ -1,0 +1,241 @@
+{
+  "reset": {
+    "teams": [
+      {
+        "team_id": "t1",
+        "token": "s1-t1-token"
+      },
+      {
+        "team_id": "t2",
+        "token": "s1-t2-token"
+      }
+    ],
+    "deployments": [
+      {
+        "deployment_id": "d1",
+        "team_id": "t1",
+        "criticality": 3,
+        "windows": [
+          0,
+          5
+        ]
+      },
+      {
+        "deployment_id": "d2",
+        "team_id": "t2",
+        "criticality": 5,
+        "windows": [
+          0,
+          3
+        ]
+      },
+      {
+        "deployment_id": "d3",
+        "team_id": "t1",
+        "criticality": 1,
+        "windows": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      }
+    ],
+    "feed_token": "s1-feed",
+    "scanner_token": "s1-scanner",
+    "ops_token": "s1-ops"
+  },
+  "active_tokens": {
+    "feed": "s1-feed-2",
+    "scanner": "s1-scanner",
+    "ops": "s1-ops",
+    "t1": "s1-t1-2",
+    "t2": "s1-t2-token"
+  },
+  "old_tokens": {
+    "feed": "s1-feed",
+    "t1": "s1-t1-token"
+  },
+  "highest_day": 5,
+  "summary": {
+    "day": 5,
+    "open_exposures": 2,
+    "overdue": 0,
+    "exploited_open": 2,
+    "risk": 8000
+  },
+  "exposures": {
+    "exposures": [
+      {
+        "deployment_id": "d1",
+        "advisory_id": "A1",
+        "package": "libz",
+        "version": "1.0.0",
+        "opened_day": 1,
+        "fix_by": 31,
+        "exploited": true,
+        "overdue": false
+      },
+      {
+        "deployment_id": "d2",
+        "advisory_id": "A1",
+        "package": "libz",
+        "version": "1.0.0",
+        "opened_day": 2,
+        "fix_by": 32,
+        "exploited": true,
+        "overdue": false
+      }
+    ],
+    "has_more": false
+  },
+  "deployments": {
+    "d1": {
+      "deployment_id": "d1",
+      "team_id": "t1",
+      "criticality": 5,
+      "windows": [
+        0,
+        5
+      ],
+      "packages": [
+        {
+          "package": "libz",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 1
+    },
+    "d2": {
+      "deployment_id": "d2",
+      "team_id": "t2",
+      "criticality": 5,
+      "windows": [
+        0,
+        3
+      ],
+      "packages": [
+        {
+          "package": "libq",
+          "version": "1.0.0"
+        },
+        {
+          "package": "libz",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 2
+    },
+    "d3": {
+      "deployment_id": "d3",
+      "team_id": "t1",
+      "criticality": 1,
+      "windows": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "packages": [],
+      "last_scan_day": null
+    }
+  },
+  "advisory_A1": {
+    "advisory_id": "A1",
+    "package": "libz",
+    "ranges": [
+      {
+        "introduced": "1.0.0",
+        "fixed": "1.2.0"
+      }
+    ],
+    "severity": 80,
+    "likelihood": 100,
+    "published_day": 0,
+    "exploited_day": 4
+  },
+  "team_d1": {
+    "deployment": {
+      "deployment_id": "d1",
+      "team_id": "t1",
+      "criticality": 5,
+      "windows": [
+        0,
+        5
+      ],
+      "packages": [
+        {
+          "package": "libz",
+          "version": "1.0.0"
+        }
+      ],
+      "last_scan_day": 1
+    }
+  },
+  "replays": [
+    {
+      "path": "/releases",
+      "caller_token": "s1-feed-2",
+      "key": "s1-key-rel",
+      "body": {
+        "package": "libq",
+        "version": "2.0.0",
+        "day": 4
+      },
+      "status": 201,
+      "json": {
+        "release": {
+          "package": "libq",
+          "version": "2.0.0",
+          "day": 4
+        }
+      }
+    },
+    {
+      "path": "/releases",
+      "caller_token": "s1-feed-2",
+      "key": "s1-key-dup",
+      "body": {
+        "package": "libz",
+        "version": "1.0.0",
+        "day": 5
+      },
+      "status": 409,
+      "json": {
+        "error": {
+          "code": "already_released",
+          "message": "release already exists"
+        }
+      }
+    },
+    {
+      "path": "/plans",
+      "caller_token": "s1-ops",
+      "key": "s1-key-plan",
+      "body": {
+        "day": 5,
+        "slots": 1
+      },
+      "status": 201,
+      "json": {
+        "plan": {
+          "day": 5,
+          "slots": 1,
+          "upgrades": [
+            {
+              "deployment_id": "d1",
+              "package": "libz",
+              "version": "1.2.0"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
