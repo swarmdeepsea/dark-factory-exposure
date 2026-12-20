@@ -69,6 +69,28 @@ def reset_empty_and_auth(ctx: Ctx):
     expect_status(imp, 204, "import ignores bogus auth")
 
 
+@check("reset_clears_token_history_allows_reuse", "§4/lead ruling 2")
+def reset_reuse_strings(ctx: Ctx):
+    ctx.reset()
+    # Reuse old token strings in a fresh reset body: history was cleared.
+    fresh = make_reset(
+        [{"team_id": "n1", "token": FEED}],
+        [{"deployment_id": "nd1", "team_id": "n1", "criticality": 2,
+          "windows": [1, 2]}],
+        feed=OPS, scanner=TEAM_TOKENS["t1"], ops=SCANNER)
+    ctx.reset(fresh)
+    ctx.body = fresh
+    ctx.feed, ctx.scanner, ctx.ops = OPS, TEAM_TOKENS["t1"], SCANNER
+    ctx.teams = {"n1": FEED}
+    expect_status(ctx.release("libz", "1.0.0", day=0), 201, "reused token string works")
+    expect_status(ctx.get("/deployments/nd1", token=FEED), 200, "reused token as team works")
+    # Reused strings act only with their new roles; the old identity is gone.
+    expect_error(ctx.get("/summary", token=OPS), 403, "forbidden",
+                 "reused ops-token string is now a feed token")
+    expect_error(ctx.get("/deployments/nd1", token=TEAM_TOKENS["t1"]), 403, "forbidden",
+                 "reused team-token string is now a scanner token")
+
+
 @check("reset_resets_highest_day", "§3/§4 reset resets highest accepted day to 0")
 def reset_resets_highest_day(ctx: Ctx):
     ctx.reset()
@@ -150,6 +172,10 @@ def reset_invalid_bodies(ctx: Ctx):
             "token", base["teams"][0]["token"]))),
         ("team token equals feed_token", mutated(lambda b: b["teams"][0].__setitem__(
             "token", base["feed_token"]))),
+        ("team token equals own team_id", mutated(lambda b: b["teams"][0].__setitem__(
+            "token", "t1"))),
+        ("feed_token equals deployment_id", mutated(lambda b: b.__setitem__(
+            "feed_token", "d1"))),
         ("feed_token equals ops_token", mutated(lambda b: b.__setitem__(
             "feed_token", base["ops_token"]))),
         ("scanner_token equals feed_token", mutated(lambda b: b.__setitem__(
@@ -451,6 +477,8 @@ def tokens_taken(ctx: Ctx):
         ("own current token for team t1", {"team_id": "t1", "token": ctx.teams["t1"]}),
         ("ops token for team t2", {"team_id": "t2", "token": ctx.ops}),
         ("scanner token for scanner", {"role": "scanner", "token": ctx.scanner}),
+        ("new token equals a team id", {"role": "feed", "token": "t1"}),
+        ("new token equals a deployment id", {"role": "feed", "token": "d1"}),
     ]
     run_cases([(label, lambda b=b: expect_error(
         ctx.rotate(b, 1), 409, "token_taken", label)) for label, b in cases])
