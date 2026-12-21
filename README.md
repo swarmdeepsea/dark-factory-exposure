@@ -41,7 +41,7 @@ cd stage-4 && cat RUN.md   # each stage folder builds and serves on its own
 
 ## Where to look first
 
-1. **A blocker caught after a PASS:** the Verifier passed stage 1 (it had written PASS to `ledger/stage-1/verdict.md` at 16:53:14Z, 4 s before the Critic posted F-01 at 16:53:18Z, then changed it to FAIL), then the Critic reproduced an export race (8 of 128 exports failed to re-import). Fix, recheck, freeze: `ledger/stage-1/critic.md`, commits `20b18cf` → `81466f5`.
+1. **A blocker caught after a PASS:** the Verifier passed stage 1 (the two checks ran in parallel: the Critic committed F-01 in `20b18cf` at 16:53:12Z, the Verifier wrote an uncommitted PASS to `ledger/stage-1/verdict.md` at 16:53:15Z, and the Critic posted F-01 in the room at 16:53:18Z; the Verifier's FAIL was committed later in `9275646` at 16:55:43Z), then the Critic reproduced an export race (8 of 128 exports failed to re-import). Fix, recheck, freeze: `ledger/stage-1/critic.md`, commits `20b18cf` → `81466f5`.
 2. **A timing breach fixed in the room:** stage 3 plans took up to 1.876 s against a 1 s limit. Two fix rounds later, 0.44–0.78 s across clean full-volume runs: `ledger/stage-3/`.
 3. **Who did what:** commit subjects carry the work item. `A` = Builder (9 commits), `B` = Verifier (18), `C` = Critic (24), plain `Log/Freeze/Add criteria` = Lead (26).
    Room text messages (`room.json`, 115 by seats): Lead 44, Verifier 31, Builder 22, Critic 18. BAND Work view task counts: Builder 16, Critic 14, Lead 16, Verifier 10 (56 total, all 100%).
