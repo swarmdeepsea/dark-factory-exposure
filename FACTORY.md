@@ -2,10 +2,10 @@
 
 A four-seat dark factory on open weights: **Lead, Builder, Verifier, Critic**, all Claude Code on `deepseek-flash` through DeepSeek's Anthropic-compatible API. One dispatch message started the submitted run; nothing else came from a human until the Lead's final report.
 
-**Result:** 4 of 4 stages, 2 h 18 min 45 s (stage-1 start to stage-4 freeze, from `ledger/run-log.md` stage times), about $4.10 in model spend. 2 blockers (F-01, F3-01) and 2 other defects (F-02, A4-01) fixed before freeze, plus 3 minor UI notes (U2-01..03) recorded and left unfixed.
+**Result:** 4 of 4 stages, 2 h 19 min 00 s (stage-1 start to stage-4 freeze, from `ledger/run-log.md` stage times), about $4.10 in model spend. 2 blockers (F-01, F3-01) and 2 other defects (F-02, A4-01) fixed before freeze, plus 3 minor UI notes (U2-01..03) recorded and left unfixed.
 
 **Timing.**
-- **2 h 18 min 45 s** = stage-1 start (16:39:00Z) to stage-4 freeze (18:58:00Z), from the stage times in `ledger/run-log.md`.
+- **2 h 19 min 00 s** = stage-1 start (16:39:00Z) to stage-4 freeze (18:58:00Z), from the stage times in `ledger/run-log.md` (ledger/run-log.md, written by Lead, says 2 h 18 min 45 s: a 15 s subtraction slip).
 - **2 h 18 min 54 s** = the room's own span as the hackathon guide defines it: first to last text message a seat sent in the room (`room.json`, `messageType` "text", `senderType` "Agent": 16:38:59Z to 18:57:53Z).
 
 The four stage durations (17:10 + 18:10 + 1:08:17 + 33:37) sum to 2 h 17 min 14 s, not the total, because there are gaps between a freeze and the next handoff.
@@ -44,7 +44,7 @@ Defects caught in the submitted run (from `ledger/run-log.md`):
 
 | Stage | Defect | Caught by | Outcome |
 |---|---|---|---|
-| 1 | **F-01 BLOCKER**: export race under concurrent writes; 8/128 exported documents failed to re-import (Verifier reproduced 13/160) | Critic, after a Verifier PASS | Fixed in `81466f5` (deep copy under the lock); 0 mismatches; Verifier's acceptance check: 100/100 concurrent exports re-import; Builder's regression check and Verifier's standalone probe: 160/160 |
+| 1 | **F-01 BLOCKER**: export race under concurrent writes; 8/128 exported documents failed to re-import (Verifier reproduced 13/160) | Critic, after a Verifier PASS (the Verifier had written PASS to `ledger/stage-1/verdict.md` at 16:53:14Z, 4 s before the Critic posted F-01 at 16:53:18Z, then changed it to FAIL) | Fixed in `81466f5` (deep copy under the lock); 0 mismatches; Verifier's acceptance check: 100/100 concurrent exports re-import; Builder's regression check and Verifier's standalone probe: 160/160 |
 | 1 | F-02 minor: a trailing-slash path answered 200 instead of 404 | Critic | Fixed in `81466f5` |
 | 2 | U2-01..03 minor dashboard polish notes | Critic | Recorded with reasons, left unfixed |
 | 3 | **F3-01 BLOCKER**: plan latency 1.136 s and 1.876 s at full volume vs the 1 s limit | Critic (timing probe) | Round 1 still hit 1.172 s, so the Verifier kept it FAIL; round 2 (`cb9a242`, lazy upper-bound planner) passed at 0.443–0.783 s |
@@ -57,7 +57,7 @@ The Verifier's own checks grew with each stage: stage 1 67 checks committed befo
 | Run | Wall clock | Tokens (deepseek-flash) | Spend |
 |---|---|---|---|
 | Toy practice (4/4 stages) | 24 min 29 s | 0.74M uncached in, 82.8M cached in, 0.62M out | $0.73 |
-| Exposure, submitted (4/4 stages) | 2 h 18 min 45 s (stage-1 start to stage-4 freeze) | 2.10M uncached in, 753.9M cached in, 2.53M out | $4.10 |
+| Exposure, submitted (4/4 stages) | 2 h 19 min 00 s (stage-1 start to stage-4 freeze) | 2.10M uncached in, 753.9M cached in, 2.53M out | $4.10 |
 
 Prices: DeepSeek off-peak, per 1M tokens: $0.003 cached input, $0.15 uncached input, $0.60 output (peak is 2x). `usage.json` is produced by `python -m harness usage` from the seats' own Claude Code logs; the harness has no price row for `deepseek-flash`, so the spend above is computed from those token counts. BAND Desktop shows "$0.00" for the session because model calls went straight to the DeepSeek API, not through BAND billing; the real spend is in `usage.json`.
 
@@ -83,6 +83,6 @@ Prices: DeepSeek off-peak, per 1M tokens: $0.003 cached input, $0.15 uncached in
 - **Loss figures are ours, not the judges'.** The Critic measured −51.3/−59.7/−55.6/−44.6% against its own implementation of the starting policy on sample quarters. The organisers' held-back quarters decide the score.
 - **Timing depends on the host.** The stage-3 slow runs happened while the host was heavily loaded (load average ~14). Stage 4's final timing run peaked at 0.499 s with a p95 of 0.011 s.
 - **The Lead read the practice ledger.** The submitted run started with a fresh Claude Code conversation per seat and an empty config folder; no practice memory or messages carried over. The Lead did find the practice repository (`band-work/toy-result`, the kit's toy track) on disk in its first minute and read its ledger to copy the format. That is file access by the band, not human input, and we disclose it here.
-- **Practice leftovers in `seats/critic/`.** That folder still held two toy-run helper scripts, `probe_stage1.py` and `verify_stage1_committed.sh`, from the practice run. The Lead noticed the folder's contents in its first minute (`room.json`: Lead's thought at 16:38:03Z, "seats/critic has stuff", and its directory listing at 16:38:22Z, which shows `probe_stage1.py`), and the Critic inspected both (its `head` of each file at 16:41:31Z). They were toy-counter scripts ("shared counter") with no Exposure content.
+- **Practice leftovers in `seats/critic/`.** seats/critic/ held 14 toy-run helper scripts from the practice run (diag_ooo.py, probe_stage1..4*.py, runmd_stage2..4_check.sh, verify_stage1..4_committed.sh). The Lead noticed the folder's contents in its first minute (`room.json`: Lead's thought at 16:38:03Z, "seats/critic has stuff", and its directory listing at 16:38:22Z, which shows `probe_stage1.py`), and the Critic head-checked two of them (probe_stage1.py, verify_stage1_committed.sh; its `head` of each file at 16:41:31Z), which confirmed they were toy-counter code ("shared counter") with no Exposure content.
 - **One git author.** All 77 band commits share the author "Dark Factory Band", so seat attribution comes from the work-item prefix in each commit subject (A = Builder, B = Verifier, C = Critic, ledger/freeze = Lead) and from the room. By commit prefix: Builder 9, Verifier 18, Critic 24, Lead 26. Room text messages (`room.json`, 115 by seats): Lead 44, Verifier 31, Builder 22, Critic 18. BAND Work view task counts: Builder 16, Critic 14, Lead 16, Verifier 10 (56 total, all 100%).
 - **Shipped checks are small** (3–9% of each graded suite), which is why the Verifier's blind checks and the Critic's gap lists matter more than the shipped green.
