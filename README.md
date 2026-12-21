@@ -2,7 +2,7 @@
 
 **Team:** Safwaan Uddin (solo) · **Track:** Exposure · **Event:** Dark Factory Hackathon with BAND (Starfield Labs)
 
-Video: https://youtu.be/kUwolLWCGRU
+Video: https://youtu.be/iMlQNmbMXhs
 
 **Result:** all 4 stages built, verified and frozen in **2 h 18 min 45 s** (stage-1 start to stage-4 freeze, from `ledger/run-log.md` stage times), from **one** human message, on `deepseek-flash` for about **$4.10**. Every stage claims its level on the shipped checks in `--mode isolated`. The band caught **2 blockers** before freezing (an export race and a 1-second latency breach).
 
