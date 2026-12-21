@@ -1,6 +1,11 @@
 #!/bin/zsh
 # Runs Claude Code for the Dark Factory seats on DeepSeek, with an isolated, empty config.
-DEEPSEEK_API_KEY="$(grep -E '^DEEPSEEK_API_KEY=' "$HOME/deepseek/.env" | head -1 | cut -d= -f2- | tr -d "\"' ")"
+# Key: $DEEPSEEK_API_KEY if set, else read from DEEPSEEK_ENV_FILE (default ~/.config/deepseek.env).
+if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
+  DEEPSEEK_ENV_FILE="${DEEPSEEK_ENV_FILE:-$HOME/.config/deepseek.env}"
+  DEEPSEEK_API_KEY="$(grep -E '^DEEPSEEK_API_KEY=' "$DEEPSEEK_ENV_FILE" | head -1 | cut -d= -f2- | tr -d "\"' ")"
+fi
+[[ -n "$DEEPSEEK_API_KEY" ]] || { print -u2 "claude-ds: no DeepSeek key (set DEEPSEEK_API_KEY or DEEPSEEK_ENV_FILE)"; exit 1; }
 export ANTHROPIC_BASE_URL="https://api.deepseek.com/anthropic"
 export ANTHROPIC_API_KEY="$DEEPSEEK_API_KEY"
 export ANTHROPIC_AUTH_TOKEN="$DEEPSEEK_API_KEY"
@@ -12,6 +17,10 @@ export CLAUDE_CODE_SUBAGENT_MODEL="deepseek-flash"
 export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 # Seats run in bypassPermissions (the auto-mode classifier can't run on DeepSeek); the
 # deny list in $CLAUDE_CONFIG_DIR/settings.json still applies. Strip any caller-given mode.
+# BAND's template must ALSO be set to bypassPermissions
+# (band runtime template set --claude-permission-mode bypassPermissions): BAND stops a runtime
+# whose reported mode differs from the one it was created with. This wrapper only keeps the
+# two in step; it does not set BAND's side.
 typeset -a args
 args=()
 while (( $# > 0 )); do
@@ -25,4 +34,5 @@ while (( $# > 0 )); do
   esac
 done
 args+=(--permission-mode bypassPermissions)
-exec "$HOME/.local/share/claude/versions/2.1.332" "${args[@]}"
+claude_bin="$(command -v claude)" || { print -u2 "claude-ds: claude not found on PATH"; exit 127; }
+exec "$claude_bin" "${args[@]}"
